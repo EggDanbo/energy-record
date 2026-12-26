@@ -1,0 +1,20 @@
+{
+  "description": "油电记 uni-app x 根工程配置：让微信开发者工具直接打开仓库根目录也能找到小程序产物（产物位于 unpackage/dist/build/mp-weixin）。",
+  "miniprogramRoot": "unpackage/dist/build/mp-weixin/",
+  "compileType": "miniprogram",
+  "libVersion": "3.18.0",
+  "appid": "wx986d07afad1dd3b3",
+  "projectname": "油电记",
+  "setting": {
+    "urlCheck": false,
+    "es6": true,
+    "postcss": true,
+    "minified": true,
+    "newFeature": true,
+    "bigPackageSizeSupport": true
+  },
+  "packOptions": {
+    "ignore": []
+  },
+  "condition": {}
+}

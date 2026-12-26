@@ -1,0 +1,1781 @@
+<script setup lang="ts">
+import { computed, ref } from 'vue'
+import AppTabBar from '@/components/AppTabBar.uvue'
+import { useAppStore } from '@/store/app.ts'
+import type { EnergyMode, EnergyRecord } from '@/types/index.ts'
+import {
+  currentMonthKey,
+  formatDateShort,
+  formatMonthTitle,
+  monthKey,
+  previousMonthKey,
+  weekdayCN,
+} from '@/utils/date.ts'
+import {
+  formatAmount,
+  formatConsumption,
+  formatCostPerKm,
+  formatInt,
+  formatMoney,
+} from '@/utils/format.ts'
+import { analyzeEnergy, chargeTypeLabel, inferChargeType, recordIsFull, recordLossPercent } from '@/utils/energy.ts'
+import { ENTRY_FROM_ADD, routes } from '@/utils/routes.ts'
+import { energyLabel, formatPlate, normalizeVehicleNickname, vehicleDisplayName, vehicleTypeLabel } from '@/utils/vehicle.ts'
+
+interface RecordView {
+  id: string
+  date: string
+  title: string
+  metaText: string
+  amountText: string
+  cost: number
+  costText: string
+  hasConsumption: boolean
+  consumption: number
+  consumptionText: string
+  note: string
+  /** 燃油未加满：待下一次加满后合并结算 */
+  isPartial: boolean
+  pendingText: string
+  /** 电耗充电方式（含损耗标记） */
+  methodText: string
+  /** 折合单价 ¥x.xx/L 或 ¥x.xx/kWh */
+  unitPriceText: string
+}
+
+interface MonthSection {
+  key: string
+  title: string
+  countText: string
+  totalText: string
+  items: RecordView[]
+}
+
+const store = useAppStore()
+let redirecting = false
+const vehicleSheetVisible = ref(false)
+
+function ensureMode() {
+  if (store.currentVehicle == null && !redirecting) {
+    redirecting = true
+    uni.reLaunch({ url: routes.entry })
+  }
+}
+
+onLoad(() => {
+  ensureMode()
+})
+
+onPageShow(() => {
+  ensureMode()
+})
+
+const mode = computed<EnergyMode>(() => store.mode === 'ev' ? 'ev' : 'fuel')
+const isEv = computed(() => mode.value === 'ev')
+const records = computed<EnergyRecord[]>(() => store.vehicleRecords)
+
+const currentVehicle = computed(() => store.currentVehicle)
+const currentPlate = computed(() => {
+  const vehicle = currentVehicle.value
+  return vehicle == null ? '' : vehicleDisplayName(vehicle)
+})
+
+interface VehicleOption {
+  id: string
+  /** 展示名：昵称优先，空则车牌 */
+  plate: string
+  /** 有昵称时补充显示车牌号 */
+  plateLine: string
+  typeText: string
+  summaryText: string
+  isEv: boolean
+  isCurrent: boolean
+}
+
+/** 车辆切换面板数据：每辆车 + 笔数 / 累计 */
+const vehicleOptions = computed<VehicleOption[]>(() => {
+  const options: VehicleOption[] = []
+  const vehicles = store.vehicles
+  for (let i = 0; i < vehicles.length; i++) {
+    const vehicle = vehicles[i]
+    const list = store.recordsForVehicle(vehicle.id)
+    let total = 0
+    for (let j = 0; j < list.length; j++)
+      total += list[j].cost
+    const hasNickname = normalizeVehicleNickname(vehicle.nickname) !== ''
+    options.push({
+      id: vehicle.id,
+      plate: vehicleDisplayName(vehicle),
+      plateLine: hasNickname ? formatPlate(vehicle.plate) : '',
+      typeText: `${vehicleTypeLabel(vehicle.type)} · ${energyLabel(vehicle.type)}`,
+      summaryText: list.length === 0 ? '还没有记录' : `${list.length} 笔 · 累计 ¥${formatMoney(total)}`,
+      isEv: vehicle.type === 'ev',
+      isCurrent: vehicle.id === store.currentVehicleId,
+    })
+  }
+  return options
+})
+
+const greeting = computed(() => {
+  const hour = new Date().getHours()
+  if (hour < 5)
+    return '夜深了'
+  if (hour < 11)
+    return '早上好'
+  if (hour < 14)
+    return '中午好'
+  if (hour < 18)
+    return '下午好'
+  return '晚上好'
+})
+
+const displayName = computed(() => {
+  return '本地车主'
+})
+
+const headerSub = computed(() => {
+  return '纯本地模式 · 记录自动保存在本机'
+})
+
+const monthHead = computed(() => {
+  const now = new Date()
+  return `${now.getFullYear()}年${now.getMonth() + 1}月`
+})
+
+const energyUnit = computed(() => isEv.value ? 'kWh' : 'L')
+const consumeUnit = computed(() => isEv.value ? 'kWh/100km' : 'L/100km')
+const actionWord = computed(() => isEv.value ? '充电' : '加油')
+
+/** 按时间正序的记录（能耗算法输入） */
+const ascRecords = computed<EnergyRecord[]>(() => records.value.slice().reverse())
+
+/** 能耗核心分析：燃油按加满对加满区间合并，电耗按扣损耗后的充入电量 */
+const analysis = computed(() => analyzeEnergy(ascRecords.value, mode.value))
+
+/** 按时间正序补充展示字段与单次百公里能耗 */
+const enrichedAsc = computed<RecordView[]>(() => {
+  const raw = ascRecords.value
+  const metrics = analysis.value.metrics
+  const views: RecordView[] = []
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    const metric = metrics[i]
+    const consumption = metric.hasConsumption ? metric.consumption : 0
+    const title = r.station === '' ? actionWord.value : `${actionWord.value} · ${r.station}`
+    const isPartial = !isEv.value && !recordIsFull(r)
+
+    let methodText = ''
+    if (isEv.value) {
+      const method = chargeTypeLabel(r.chargeType == null ? inferChargeType(r.station) : r.chargeType)
+      const loss = recordLossPercent(r)
+      methodText = loss > 0 ? `${method} · 损耗 ${Math.round(loss * 10) / 10}%` : method
+    }
+
+    views.push({
+      id: r.id,
+      date: r.date,
+      title,
+      metaText: `${formatDateShort(r.date)} ${weekdayCN(r.date)} · ${formatInt(r.odometer)} km`,
+      amountText: `${formatAmount(r.amount)} ${energyUnit.value}`,
+      cost: r.cost,
+      costText: formatMoney(r.cost),
+      hasConsumption: metric.hasConsumption,
+      consumption,
+      consumptionText: metric.hasConsumption ? `${formatConsumption(consumption)} ${consumeUnit.value}` : '',
+      note: r.note,
+      isPartial,
+      pendingText: isPartial ? '未加满 · 待结算' : '',
+      methodText,
+      unitPriceText: r.amount > 0 ? `¥${formatMoney(r.cost / r.amount)}/${energyUnit.value}` : '',
+    })
+  }
+  return views
+})
+
+const viewsDesc = computed<RecordView[]>(() => enrichedAsc.value.slice().reverse())
+
+const summary = computed(() => {
+  const raw = ascRecords.value
+  const cur = currentMonthKey()
+  const prev = previousMonthKey(cur)
+
+  let monthCost = 0
+  let lastMonthCost = 0
+  let monthDistance = 0
+  let monthCount = 0
+  const totalCount = raw.length
+  let prevOdo: number | null = null
+
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    let delta = 0
+    if (prevOdo != null) {
+      const d = r.odometer - prevOdo
+      if (d > 0)
+        delta = d
+    }
+    prevOdo = r.odometer
+
+    const mk = monthKey(r.date)
+    if (mk === cur) {
+      monthCost += r.cost
+      monthCount += 1
+      monthDistance += delta
+    }
+    else if (mk === prev) {
+      lastMonthCost += r.cost
+    }
+  }
+
+  // 稳定口径：燃油只统计已结算的加满区间；电耗统计扣损耗后的有效区间
+  const avgConsumption = analysis.value.avgConsumption
+  const perKmCost = monthDistance > 0 ? monthCost / monthDistance : null
+
+  let momText = ''
+  if (totalCount === 0) {
+    momText = '记录第一笔后开始统计'
+  }
+  else if (lastMonthCost > 0) {
+    const pct = Math.round(((monthCost - lastMonthCost) / lastMonthCost) * 100)
+    if (Math.abs(pct) < 1)
+      momText = '与上月支出持平'
+    else if (pct > 0)
+      momText = `较上月多花 ${pct}%`
+    else
+      momText = `较上月省 ${Math.abs(pct)}%`
+  }
+  else {
+    momText = `累计 ${totalCount} 笔记录`
+  }
+
+  return {
+    monthCost,
+    monthCount,
+    totalCount,
+    monthDistanceText: formatInt(monthDistance),
+    avgText: avgConsumption == null ? '--' : formatConsumption(avgConsumption),
+    hasAvg: avgConsumption != null,
+    perKmText: perKmCost == null ? '--' : formatCostPerKm(perKmCost),
+    hasPerKm: perKmCost != null,
+    momText,
+  }
+})
+
+/** 最近几次能耗的迷你柱状图 */
+const sparkBars = computed(() => {
+  const values: number[] = []
+  for (let i = 0; i < enrichedAsc.value.length; i++) {
+    const view = enrichedAsc.value[i]
+    if (view.hasConsumption)
+      values.push(view.consumption)
+  }
+  const recent = values.slice(Math.max(0, values.length - 6))
+  if (recent.length < 2)
+    return []
+  let min = recent[0]
+  let max = recent[0]
+  for (let i = 1; i < recent.length; i++) {
+    if (recent[i] < min)
+      min = recent[i]
+    if (recent[i] > max)
+      max = recent[i]
+  }
+  const span = max - min
+  const bars: { id: string, height: number, isLast: boolean }[] = []
+  for (let i = 0; i < recent.length; i++) {
+    const ratio = span > 0 ? (recent[i] - min) / span : 0.5
+    bars.push({
+      id: `bar-${i}`,
+      height: Math.round(28 + ratio * 72),
+      isLast: i === recent.length - 1,
+    })
+  }
+  return bars
+})
+
+/** 按月分组（列表已按日期倒序） */
+const sections = computed<MonthSection[]>(() => {
+  const cur = currentMonthKey()
+  const order: string[] = []
+  const map: { [key: string]: MonthSection } = {}
+  const totals: { [key: string]: number } = {}
+  for (let i = 0; i < viewsDesc.value.length; i++) {
+    const view = viewsDesc.value[i]
+    const key = monthKey(view.date)
+    if (map[key] == null) {
+      order.push(key)
+      map[key] = {
+        key,
+        title: formatMonthTitle(key, cur),
+        countText: '',
+        totalText: '',
+        items: [],
+      }
+      totals[key] = 0
+    }
+    map[key].items.push(view)
+    totals[key] += view.cost
+  }
+  const list: MonthSection[] = []
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i]
+    const section = map[key]
+    section.countText = `${section.items.length} 笔`
+    section.totalText = `¥${formatMoney(totals[key])}`
+    list.push(section)
+  }
+  return list
+})
+
+function openVehicleSheet() {
+  vehicleSheetVisible.value = true
+}
+
+function closeVehicleSheet() {
+  vehicleSheetVisible.value = false
+}
+
+function selectVehicle(id: string) {
+  if (id !== store.currentVehicleId) {
+    const saved = store.setCurrentVehicle(id)
+    if (!saved && store.persistError !== '')
+      uni.showToast({ title: '已切换，但本机保存失败', icon: 'none' })
+  }
+  vehicleSheetVisible.value = false
+}
+
+function goAddVehicle() {
+  vehicleSheetVisible.value = false
+  uni.navigateTo({ url: `${routes.entry}?from=${ENTRY_FROM_ADD}` })
+}
+
+function goAdd() {
+  if (store.currentVehicle == null) {
+    uni.reLaunch({ url: routes.entry })
+    return
+  }
+  uni.navigateTo({ url: routes.addRecord })
+}
+
+function goEditRecord(recordId: string) {
+  uni.navigateTo({ url: `${routes.addRecord}?id=${recordId}` })
+}
+
+async function confirmDeleteRecord(item: RecordView) {
+  const res = await uni.showModal({
+    title: `删除这笔${actionWord.value}记录？`,
+    content: `${item.metaText} · ${item.amountText} · ¥${item.costText}\n删除后无法恢复，本月汇总与能耗会按剩余记录重新计算。`,
+    confirmText: '删除',
+    cancelText: '取消',
+    confirmColor: '#C44737',
+  })
+  if (res == null || !res.confirm)
+    return
+  const ok = store.deleteRecord(item.id)
+  if (!ok) {
+    uni.showToast({ title: '记录不存在或已删除', icon: 'none' })
+    return
+  }
+  uni.showToast({
+    title: store.persistError === '' ? '记录已删除' : '已删除，但本机保存失败',
+    icon: 'none',
+  })
+}
+
+function loadDemo() {
+  const added = store.seedDemo()
+  if (added > 0)
+    uni.showToast({ title: `已载入 ${added} 笔示例数据`, icon: 'none' })
+}
+</script>
+
+<template>
+  <view :class="store.theme === 'dark' ? 'page page--dark' : 'page'">
+    <view class="content">
+      <!-- 顶部 -->
+      <view class="topbar">
+        <view class="topbar-left">
+          <image class="brand-logo" src="/static/logo.png" mode="aspectFit" />
+          <view class="topbar-text">
+            <text class="topbar-title">
+              {{ greeting }}，{{ displayName }}
+            </text>
+            <text class="topbar-sub">
+              {{ headerSub }}
+            </text>
+          </view>
+        </view>
+
+        <view class="mode-pill vehicle-pill" :class="isEv ? 'mode-pill--ev' : 'mode-pill--fuel'" @click="openVehicleSheet">
+          <view class="vehicle-pill-dot" :class="isEv ? 'vehicle-pill-dot--ev' : 'vehicle-pill-dot--fuel'" />
+          <text class="mode-pill-text vehicle-pill-text">
+            {{ currentPlate }}
+          </text>
+          <view class="mode-pill-caret" :class="isEv ? 'mode-pill-caret--ev' : 'mode-pill-caret--fuel'" />
+        </view>
+      </view>
+
+      <!-- 本月概览 -->
+      <view class="hero-card" :class="isEv ? 'hero-card--ev' : 'hero-card--fuel'">
+
+        <view class="hero-top">
+          <view class="hero-top-left">
+            <text class="hero-label">
+              本月用车支出
+            </text>
+            <view class="hero-amount-row">
+              <text class="hero-currency">
+                ¥
+              </text>
+              <text class="hero-amount num">
+                {{ formatMoney(summary.monthCost) }}
+              </text>
+            </view>
+            <view class="hero-mom">
+              <view class="hero-mom-dot" />
+              <text class="hero-mom-text">
+                {{ summary.momText }}
+              </text>
+              <text class="hero-mom-sep">
+                ·
+              </text>
+              <text class="hero-mom-text">
+                本月 {{ summary.monthCount }} 笔
+              </text>
+            </view>
+          </view>
+
+          <view class="hero-top-right">
+            <view class="hero-month-pill">
+              <text class="hero-month-text">
+                {{ monthHead }}
+              </text>
+            </view>
+            <view v-if="sparkBars.length > 0" class="hero-spark">
+              <view class="hero-spark-bars">
+                <view
+                  v-for="bar in sparkBars"
+                  :key="bar.id"
+                  class="spark-bar"
+                  :class="bar.isLast ? 'spark-bar--last' : ''"
+                  :style="{ height: bar.height + '%' }"
+                />
+              </view>
+              <text class="hero-spark-label">
+                近 {{ sparkBars.length }} 次能耗
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <view class="hero-divider" />
+
+        <view class="hero-stats">
+          <view class="hero-stat">
+            <text class="hero-stat-label">
+              本月里程
+            </text>
+            <view class="hero-stat-value-row">
+              <text class="hero-stat-value num">
+                {{ summary.monthDistanceText }}
+              </text>
+              <text class="hero-stat-unit">
+                km
+              </text>
+            </view>
+          </view>
+          <view class="hero-stat-divider" />
+          <view class="hero-stat">
+            <text class="hero-stat-label">
+              {{ isEv ? '百公里电耗' : '百公里油耗' }}
+            </text>
+            <view class="hero-stat-value-row">
+              <text class="hero-stat-value num">
+                {{ summary.avgText }}
+              </text>
+              <text v-if="summary.hasAvg" class="hero-stat-unit">
+                {{ isEv ? 'kWh' : 'L' }}
+              </text>
+            </view>
+          </view>
+          <view class="hero-stat-divider" />
+          <view class="hero-stat">
+            <text class="hero-stat-label">
+              每公里成本
+            </text>
+            <view class="hero-stat-value-row">
+              <text class="hero-stat-value num">
+                {{ summary.perKmText }}
+              </text>
+              <text v-if="summary.hasPerKm" class="hero-stat-unit">
+                元
+              </text>
+            </view>
+          </view>
+        </view>
+      </view>
+
+      <!-- 空状态 -->
+      <view v-if="records.length === 0" class="empty-card">
+        <view class="empty-art">
+          <view class="empty-ring empty-ring--outer" />
+          <view class="empty-ring empty-ring--inner" />
+          <view class="empty-icon-wrap" :class="isEv ? 'empty-icon-wrap--ev' : 'empty-icon-wrap--fuel'">
+            <image class="empty-icon" :src="isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+          </view>
+        </view>
+        <text class="empty-title">
+          {{ isEv ? '还没有电耗记录' : '还没有油耗记录' }}
+        </text>
+        <text class="empty-desc">
+          {{ isEv ? '记下第一笔充电，开始看清每一公里的电耗与成本。' : '记下第一笔加油，开始看清每一公里的油耗与成本。' }}
+        </text>
+        <view class="empty-primary" @click="goAdd">
+          <text class="empty-primary-text">
+            {{ isEv ? '记下第一笔充电' : '记下第一笔加油' }}
+          </text>
+        </view>
+        <view class="empty-secondary" @click="loadDemo">
+          <text class="empty-secondary-text">
+            先看看示例数据（原型）
+          </text>
+        </view>
+      </view>
+
+      <!-- 记录列表 -->
+      <view v-else class="list">
+        <view class="list-head">
+          <view class="list-head-left">
+            <text class="list-title">
+              全部记录
+            </text>
+            <view class="list-count-badge">
+              <text class="list-count-text">
+                {{ records.length }} 笔
+              </text>
+            </view>
+          </view>
+          <text class="list-tip">
+            按时间倒序
+          </text>
+        </view>
+
+        <view v-for="section in sections" :key="section.key" class="month-group">
+          <view class="month-head">
+            <view class="month-head-left">
+              <text class="month-title">
+                {{ section.title }}
+              </text>
+              <text class="month-count">
+                {{ section.countText }}
+              </text>
+            </view>
+            <text class="month-total num">
+              {{ section.totalText }}
+            </text>
+          </view>
+
+          <view v-for="item in section.items" :key="item.id" class="record-card">
+            <view class="record-icon" :class="isEv ? 'record-icon--ev' : 'record-icon--fuel'">
+              <image class="record-icon-img" :src="isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+            </view>
+            <view class="record-main">
+              <view class="record-top">
+                <text class="record-title">
+                  {{ item.title }}
+                </text>
+                <text class="record-cost num">
+                  ¥{{ item.costText }}
+                </text>
+              </view>
+              <text class="record-meta">
+                {{ item.metaText }}
+              </text>
+              <view class="record-chips">
+                <text class="energy-chip" :class="isEv ? 'energy-chip--ev' : 'energy-chip--fuel'">
+                  {{ item.amountText }}
+                </text>
+                <text v-if="item.methodText !== ''" class="method-chip">
+                  {{ item.methodText }}
+                </text>
+                <text v-if="item.isPartial" class="pending-chip">
+                  {{ item.pendingText }}
+                </text>
+                <text v-if="item.hasConsumption" class="consume-chip">
+                  {{ item.consumptionText }}
+                </text>
+                <text v-if="item.unitPriceText !== ''" class="unit-chip">
+                  {{ item.unitPriceText }}
+                </text>
+              </view>
+              <text v-if="item.note !== ''" class="record-note">
+                {{ item.note }}
+              </text>
+              <view class="record-actions">
+                <view class="record-action" @click.stop="goEditRecord(item.id)">
+                  <text class="record-action-text">
+                    编辑
+                  </text>
+                </view>
+                <view class="record-action record-action--danger" @click.stop="confirmDeleteRecord(item)">
+                  <text class="record-action-text record-action-text--danger">
+                    删除
+                  </text>
+                </view>
+              </view>
+            </view>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <!-- 车辆切换面板 -->
+    <view v-if="vehicleSheetVisible" class="sheet-mask" @click="closeVehicleSheet">
+      <view class="sheet-panel" @click.stop>
+        <view class="sheet-head">
+          <view class="sheet-head-left">
+            <text class="sheet-title">
+              切换车辆
+            </text>
+            <text class="sheet-sub">
+              共 {{ vehicleOptions.length }} 辆 · 记录按车辆分开保存
+            </text>
+          </view>
+          <view class="sheet-close" @click="closeVehicleSheet">
+            <text class="sheet-close-text">
+              ×
+            </text>
+          </view>
+        </view>
+
+        <view class="sheet-list">
+          <view
+            v-for="option in vehicleOptions"
+            :key="option.id"
+            class="sheet-item"
+            :class="option.isCurrent ? (option.isEv ? 'sheet-item--ev-current' : 'sheet-item--fuel-current') : ''"
+            @click="selectVehicle(option.id)"
+          >
+            <view class="sheet-item-icon" :class="option.isEv ? 'sheet-item-icon--ev' : 'sheet-item-icon--fuel'">
+              <image class="sheet-item-img" :src="option.isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+            </view>
+            <view class="sheet-item-info">
+              <view class="sheet-item-title-row">
+                <text class="sheet-item-plate">
+                  {{ option.plate }}
+                </text>
+                <view class="sheet-item-type" :class="option.isEv ? 'sheet-item-type--ev' : 'sheet-item-type--fuel'">
+                  <text class="sheet-item-type-text" :class="option.isEv ? 'sheet-item-type-text--ev' : 'sheet-item-type-text--fuel'">
+                    {{ option.typeText }}
+                  </text>
+                </view>
+              </view>
+              <text v-if="option.plateLine !== ''" class="sheet-item-plate-line">
+                {{ option.plateLine }}
+              </text>
+              <text class="sheet-item-summary">
+                {{ option.summaryText }}
+              </text>
+            </view>
+            <view v-if="option.isCurrent" class="sheet-current">
+              <text class="sheet-current-text">
+                当前
+              </text>
+            </view>
+            <view v-else class="sheet-switch">
+              <text class="sheet-switch-text">
+                切换
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <view class="sheet-add" @click="goAddVehicle">
+          <text class="sheet-add-plus">
+            ＋
+          </text>
+          <text class="sheet-add-text">
+            添加车辆
+          </text>
+        </view>
+      </view>
+    </view>
+
+    <AppTabBar active="home" />
+  </view>
+</template>
+
+<style>
+.page {
+  width: 100%;
+  min-height: 100vh;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  background-color: #ffffff;
+}
+
+.content {
+  box-sizing: border-box;
+  padding: calc(24rpx + var(--status-bar-height, env(safe-area-inset-top, 0px))) 32rpx calc(230rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.num {
+  font-family: 'DIN Alternate', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif;
+}
+
+/* ---------- 顶部 ---------- */
+.topbar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.brand-logo {
+  width: 68rpx;
+  height: 68rpx;
+  border-radius: 20rpx;
+  flex-shrink: 0;
+}
+
+.topbar-text {
+  margin-left: 16rpx;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar-title {
+  font-size: 31rpx;
+  line-height: 42rpx;
+  font-weight: 700;
+  color: #17251f;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.topbar-sub {
+  margin-top: 2rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mode-pill {
+  flex-shrink: 0;
+  height: 64rpx;
+  padding: 0 20rpx;
+  margin-left: 16rpx;
+  border-radius: 32rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.mode-pill--fuel {
+  background-color: #fbe6db;
+  border: 2rpx solid rgba(232, 98, 58, 0.16);
+}
+
+.mode-pill--ev {
+  background-color: #ddf2ec;
+  border: 2rpx solid rgba(12, 155, 130, 0.16);
+}
+
+.mode-pill-icon {
+  width: 32rpx;
+  height: 32rpx;
+  margin-right: 8rpx;
+}
+
+.mode-pill-text {
+  font-size: 23rpx;
+  line-height: 32rpx;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.mode-pill--fuel .mode-pill-text {
+  color: #b64a25;
+}
+
+.mode-pill--ev .mode-pill-text {
+  color: #087866;
+}
+
+.mode-pill-caret {
+  width: 10rpx;
+  height: 10rpx;
+  margin-left: 10rpx;
+  border-right: 3rpx solid #b64a25;
+  border-bottom: 3rpx solid #b64a25;
+  transform: rotate(45deg) translateY(-3rpx);
+}
+
+.mode-pill-caret--fuel {
+  border-color: #b64a25;
+}
+
+.mode-pill-caret--ev {
+  border-color: #087866;
+}
+
+/* ---------- 本月概览卡 ---------- */
+.hero-card {
+  position: relative;
+  margin-top: 30rpx;
+  padding: 34rpx 32rpx 30rpx;
+  border-radius: 44rpx;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.hero-card--fuel {
+  background-color: #e8623a;
+  box-shadow: 0 20rpx 44rpx rgba(232, 98, 58, 0.28);
+}
+
+.hero-card--ev {
+  background-color: #0c9b82;
+  box-shadow: 0 20rpx 44rpx rgba(12, 155, 130, 0.28);
+}
+
+.hero-top {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.hero-top-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-label {
+  font-size: 23rpx;
+  line-height: 32rpx;
+  color: rgba(255, 253, 248, 0.88);
+  letter-spacing: 1rpx;
+}
+
+.hero-amount-row {
+  margin-top: 6rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+}
+
+.hero-currency {
+  font-size: 32rpx;
+  line-height: 44rpx;
+  font-weight: 600;
+  color: #fff9ef;
+  margin-right: 8rpx;
+}
+
+.hero-card--fuel .hero-currency,
+.hero-card--ev .hero-currency {
+  color: #fff9ef;
+}
+
+.hero-amount {
+  font-size: 74rpx;
+  line-height: 82rpx;
+  font-weight: 700;
+  letter-spacing: -1rpx;
+  color: #fff9ef;
+}
+
+.hero-mom {
+  margin-top: 12rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.hero-mom-dot {
+  width: 8rpx;
+  height: 8rpx;
+  border-radius: 4rpx;
+  margin-right: 10rpx;
+}
+
+.hero-mom-dot {
+  background-color: #fff9ef;
+}
+
+.hero-mom-text {
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: rgba(255, 253, 248, 0.88);
+}
+
+.hero-mom-sep {
+  margin: 0 10rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: rgba(255, 253, 248, 0.56);
+}
+
+.hero-top-right {
+  flex-shrink: 0;
+  margin-left: 16rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.hero-month-pill {
+  height: 44rpx;
+  padding: 0 18rpx;
+  border-radius: 22rpx;
+  background-color: rgba(255, 253, 248, 0.18);
+  border: 2rpx solid rgba(255, 253, 248, 0.22);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.hero-month-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #fff9ef;
+  white-space: nowrap;
+}
+
+.hero-spark {
+  margin-top: 22rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.hero-spark-bars {
+  height: 68rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
+.spark-bar {
+  width: 8rpx;
+  margin-left: 8rpx;
+  border-radius: 4rpx;
+  background-color: rgba(255, 253, 248, 0.42);
+}
+
+.hero-card--fuel .spark-bar--last,
+.hero-card--ev .spark-bar--last {
+  background-color: #fff9ef;
+}
+
+.hero-spark-label {
+  margin-top: 8rpx;
+  font-size: 18rpx;
+  line-height: 26rpx;
+  color: rgba(255, 253, 248, 0.8);
+  text-align: right;
+  white-space: nowrap;
+}
+
+.hero-divider {
+  position: relative;
+  height: 2rpx;
+  margin: 28rpx 0 24rpx;
+  background-color: rgba(255, 253, 248, 0.22);
+}
+
+.hero-stats {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.hero-stat {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-stat-divider {
+  width: 2rpx;
+  margin: 4rpx 18rpx;
+  background-color: rgba(255, 253, 248, 0.22);
+}
+
+.hero-stat-label {
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: rgba(255, 253, 248, 0.88);
+  white-space: nowrap;
+}
+
+.hero-stat-value-row {
+  margin-top: 8rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+}
+
+.hero-stat-value {
+  font-size: 38rpx;
+  line-height: 46rpx;
+  font-weight: 700;
+  color: #fff9ef;
+  white-space: nowrap;
+}
+
+.hero-stat-unit {
+  margin-left: 6rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: rgba(255, 253, 248, 0.82);
+  white-space: nowrap;
+}
+
+/* ---------- 空状态 ---------- */
+.empty-card {
+  margin-top: 30rpx;
+  padding: 40rpx 36rpx 32rpx;
+  border-radius: 40rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 10rpx 30rpx rgba(23, 37, 31, 0.04);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.empty-art {
+  position: relative;
+  width: 220rpx;
+  height: 220rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-ring {
+  position: absolute;
+  border-radius: 50%;
+}
+
+.empty-ring--outer {
+  width: 220rpx;
+  height: 220rpx;
+  border: 2rpx dashed #ddd6c7;
+}
+
+.empty-ring--inner {
+  width: 164rpx;
+  height: 164rpx;
+  border: 2rpx solid #f0ebe0;
+}
+
+.empty-icon-wrap {
+  width: 112rpx;
+  height: 112rpx;
+  border-radius: 36rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-icon-wrap--fuel {
+  background-color: #fce7dd;
+}
+
+.empty-icon-wrap--ev {
+  background-color: #ddf2ec;
+}
+
+.empty-icon {
+  width: 60rpx;
+  height: 60rpx;
+}
+
+.empty-title {
+  margin-top: 18rpx;
+  font-size: 34rpx;
+  line-height: 46rpx;
+  font-weight: 700;
+  color: #17251f;
+  text-align: center;
+}
+
+.empty-desc {
+  margin-top: 12rpx;
+  max-width: 600rpx;
+  font-size: 24rpx;
+  line-height: 38rpx;
+  color: #7a857d;
+  text-align: center;
+}
+
+.empty-primary {
+  margin-top: 30rpx;
+  width: 100%;
+  height: 98rpx;
+  border-radius: 32rpx;
+  background-color: #17251f;
+  box-shadow: 0 14rpx 28rpx rgba(23, 37, 31, 0.18);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-primary-text {
+  font-size: 29rpx;
+  line-height: 38rpx;
+  font-weight: 600;
+  color: #fffdf8;
+}
+
+.empty-secondary {
+  margin-top: 20rpx;
+  padding: 6rpx 16rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-secondary-text {
+  font-size: 24rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #6b7970;
+  text-decoration: underline;
+}
+
+/* ---------- 记录列表 ---------- */
+.list {
+  margin-top: 34rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.list-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4rpx;
+}
+
+.list-head-left {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.list-title {
+  font-size: 34rpx;
+  line-height: 44rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.list-count-badge {
+  margin-left: 14rpx;
+  height: 38rpx;
+  padding: 0 16rpx;
+  border-radius: 19rpx;
+  background-color: #ebe5d9;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.list-count-text {
+  font-size: 21rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #6b756d;
+}
+
+.list-tip {
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #a29b8e;
+}
+
+.month-group {
+  margin-top: 26rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.month-head {
+  padding: 0 6rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.month-head-left {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.month-title {
+  font-size: 25rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #4b5a51;
+}
+
+.month-count {
+  margin-left: 12rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #989184;
+}
+
+.month-total {
+  font-size: 23rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #7a857d;
+}
+
+.record-card {
+  margin-top: 16rpx;
+  padding: 24rpx;
+  border-radius: 30rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 6rpx 20rpx rgba(23, 37, 31, 0.035);
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  box-sizing: border-box;
+}
+
+.record-icon {
+  flex-shrink: 0;
+  width: 80rpx;
+  height: 80rpx;
+  border-radius: 26rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.record-icon--fuel {
+  background-color: #fce7dd;
+}
+
+.record-icon--ev {
+  background-color: #ddf2ec;
+}
+
+.record-icon-img {
+  width: 42rpx;
+  height: 42rpx;
+}
+
+.record-main {
+  flex: 1;
+  min-width: 0;
+  margin-left: 20rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.record-top {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.record-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 28rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.record-cost {
+  flex-shrink: 0;
+  margin-left: 16rpx;
+  font-size: 32rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+.record-meta {
+  margin-top: 6rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #8a9188;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.record-chips {
+  margin-top: 14rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.energy-chip {
+  height: 40rpx;
+  line-height: 40rpx;
+  padding: 0 16rpx;
+  margin-right: 10rpx;
+  border-radius: 20rpx;
+  font-size: 21rpx;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.energy-chip--fuel {
+  color: #b64a25;
+  background-color: #fce7dd;
+}
+
+.energy-chip--ev {
+  color: #087866;
+  background-color: #ddf2ec;
+}
+
+.consume-chip {
+  height: 40rpx;
+  line-height: 40rpx;
+  padding: 0 16rpx;
+  border-radius: 20rpx;
+  font-size: 21rpx;
+  font-weight: 600;
+  color: #56635b;
+  background-color: #f1ece2;
+  white-space: nowrap;
+}
+
+.pending-chip {
+  height: 40rpx;
+  line-height: 40rpx;
+  padding: 0 16rpx;
+  margin-right: 10rpx;
+  border-radius: 20rpx;
+  font-size: 21rpx;
+  font-weight: 600;
+  color: #9a5a12;
+  background-color: #fbeed6;
+  white-space: nowrap;
+}
+
+.method-chip {
+  height: 40rpx;
+  line-height: 40rpx;
+  padding: 0 16rpx;
+  margin-right: 10rpx;
+  border-radius: 20rpx;
+  font-size: 21rpx;
+  font-weight: 600;
+  color: #087866;
+  background-color: #e9f5f1;
+  white-space: nowrap;
+}
+
+.unit-chip {
+  height: 40rpx;
+  line-height: 40rpx;
+  padding: 0 14rpx;
+  margin-right: 10rpx;
+  border-radius: 20rpx;
+  font-size: 20rpx;
+  font-weight: 600;
+  color: #6f7b73;
+  background-color: #f6f3ec;
+  white-space: nowrap;
+}
+
+.record-note {
+  margin-top: 12rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #9b9487;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.record-actions {
+  margin-top: 14rpx;
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-end;
+  align-items: center;
+}
+
+.record-action {
+  height: 44rpx;
+  padding: 0 18rpx;
+  margin-left: 10rpx;
+  border-radius: 22rpx;
+  background-color: #f4efe6;
+  border: 2rpx solid #e6dfd1;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.record-action--danger {
+  background-color: rgba(196, 71, 55, 0.06);
+  border-color: rgba(196, 71, 55, 0.2);
+}
+
+.record-action-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #4d5c53;
+}
+
+.record-action-text--danger {
+  color: #c44737;
+}
+/* ---------- 当前车辆胶囊 ---------- */
+.vehicle-pill {
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+}
+
+.vehicle-pill-dot {
+  width: 12rpx;
+  height: 12rpx;
+  margin-right: 10rpx;
+  border-radius: 6rpx;
+  flex-shrink: 0;
+}
+
+.vehicle-pill-dot--fuel {
+  background-color: #e8623a;
+}
+
+.vehicle-pill-dot--ev {
+  background-color: #0c9b82;
+}
+
+.vehicle-pill-text {
+  font-size: 22rpx;
+  line-height: 32rpx;
+  letter-spacing: 1rpx;
+}
+
+/* ---------- 车辆切换面板 ---------- */
+.sheet-mask {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 80;
+  background-color: rgba(15, 25, 20, 0.46);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.sheet-panel {
+  width: 100%;
+  max-width: 430px;
+  max-height: 82vh;
+  box-sizing: border-box;
+  padding: 30rpx 32rpx calc(26rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0rpx)));
+  border-radius: 42rpx 42rpx 0 0;
+  background-color: #ffffff;
+  box-shadow: 0 -16rpx 50rpx rgba(0, 0, 0, 0.12);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
+.sheet-head {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.sheet-head-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sheet-title {
+  font-size: 34rpx;
+  line-height: 44rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.sheet-sub {
+  margin-top: 6rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+}
+
+.sheet-close {
+  width: 56rpx;
+  height: 56rpx;
+  margin-left: 16rpx;
+  border-radius: 28rpx;
+  background-color: #f4efe6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sheet-close-text {
+  font-size: 36rpx;
+  line-height: 40rpx;
+  color: #6d7a71;
+}
+.sheet-list {
+  margin-top: 22rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.sheet-item {
+  margin-top: 14rpx;
+  padding: 22rpx 20rpx;
+  border-radius: 30rpx;
+  border: 3rpx solid #ece6da;
+  background-color: #fbf8f1;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.sheet-item--fuel-current {
+  border-color: #e8623a;
+  background-color: #fce7db;
+}
+
+.sheet-item--ev-current {
+  border-color: #0c9b82;
+  background-color: #ddf3ed;
+}
+
+.sheet-item-icon {
+  width: 72rpx;
+  height: 72rpx;
+  border-radius: 24rpx;
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet-item-icon--fuel {
+  background-color: #fce7dd;
+}
+
+.sheet-item-icon--ev {
+  background-color: #ddf2ec;
+}
+
+.sheet-item-img {
+  width: 38rpx;
+  height: 38rpx;
+}
+
+.sheet-item-info {
+  flex: 1;
+  min-width: 0;
+  margin-left: 16rpx;
+  display: flex;
+  flex-direction: column;
+}
+.sheet-item-title-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.sheet-item-plate {
+  font-size: 30rpx;
+  line-height: 38rpx;
+  font-weight: 800;
+  letter-spacing: 1rpx;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+.sheet-item-plate-line {
+  margin-top: 2rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: #8a9188;
+  white-space: nowrap;
+}
+
+.sheet-item-type {
+  margin-left: 10rpx;
+  height: 34rpx;
+  padding: 0 12rpx;
+  border-radius: 17rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet-item-type--fuel {
+  background-color: rgba(232, 98, 58, 0.12);
+}
+
+.sheet-item-type--ev {
+  background-color: rgba(12, 155, 130, 0.12);
+}
+
+.sheet-item-type-text {
+  font-size: 18rpx;
+  line-height: 24rpx;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.sheet-item-type-text--fuel {
+  color: #b64a25;
+}
+
+.sheet-item-type-text--ev {
+  color: #087866;
+}
+
+.sheet-item-summary {
+  margin-top: 4rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #7a857d;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.sheet-current {
+  margin-left: 12rpx;
+  height: 40rpx;
+  padding: 0 14rpx;
+  border-radius: 20rpx;
+  background-color: #17251f;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sheet-current-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 700;
+  color: #fffdf8;
+  white-space: nowrap;
+}
+
+.sheet-switch {
+  margin-left: 12rpx;
+  height: 40rpx;
+  padding: 0 14rpx;
+  border-radius: 20rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #dcd5c8;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.sheet-switch-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #4d5c53;
+  white-space: nowrap;
+}
+
+.sheet-add {
+  margin-top: 22rpx;
+  height: 96rpx;
+  border-radius: 30rpx;
+  border: 2rpx dashed #cfc7b9;
+  background-color: #faf7f0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.sheet-add-plus {
+  font-size: 34rpx;
+  line-height: 40rpx;
+  font-weight: 600;
+  color: #17251f;
+}
+
+.sheet-add-text {
+  margin-left: 8rpx;
+  font-size: 28rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+</style>

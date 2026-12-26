@@ -1,0 +1,1309 @@
+<script setup lang="ts">
+import { computed, ref, watch } from 'vue'
+import { useAppStore } from '@/store/app.ts'
+import type { EnergyMode, Vehicle } from '@/types/index.ts'
+import { ENTRY_FROM_ADD, routes } from '@/utils/routes.ts'
+import {
+  formatPlate,
+  inferVehicleType,
+  isValidPlate,
+  normalizePlate,
+} from '@/utils/vehicle.ts'
+
+const store = useAppStore()
+
+/** 从首页 / 我的过来新增车辆（车库已有车，可返回） */
+const adding = ref(false)
+const ready = ref(false)
+const plateInput = ref('')
+const selectedType = ref<EnergyMode | null>(null)
+const errorMsg = ref('')
+const editingVehicleId = ref('')
+const nicknameInput = ref('')
+const modelInput = ref('')
+const capacityInput = ref('')
+let entering = false
+let skipNextInfer = false
+
+/** 正在编辑的车辆（新增时为空） */
+const editingVehicle = computed<Vehicle | null>(() => {
+  if (editingVehicleId.value === '')
+    return null
+  const list = store.vehicles
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].id === editingVehicleId.value)
+      return list[i]
+  }
+  return null
+})
+const isEditingVehicle = computed(() => editingVehicle.value != null)
+/** 已有记录时锁定动力类型，避免历史记录的油耗 / 电耗口径被切换 */
+const typeLocked = computed(() => {
+  const vehicle = editingVehicle.value
+  if (vehicle == null)
+    return false
+  return store.recordsForVehicle(vehicle.id).length > 0
+})
+
+const capacityLabel = computed(() => selectedType.value === 'ev' ? '电池容量' : '油箱容量')
+const capacityUnit = computed(() => selectedType.value === 'ev' ? 'kWh' : 'L')
+const capacityPlaceholder = computed(() => selectedType.value === 'ev' ? '选填，如 60' : '选填，如 50')
+
+const heroKicker = computed(() => {
+  if (isEditingVehicle.value)
+    return 'GARAGE · EDIT VEHICLE'
+  return adding.value ? 'GARAGE · NEW VEHICLE' : 'START · ADD YOUR VEHICLE'
+})
+const heroLineA = computed(() => {
+  if (isEditingVehicle.value)
+    return '编辑车辆资料，'
+  return adding.value ? '再添一辆车，' : '先添加你的车，'
+})
+const heroLineB = computed(() => {
+  if (isEditingVehicle.value)
+    return '账本接着算'
+  return adding.value ? '账本分开算' : '再记每一公里'
+})
+const heroSubA = computed(() => {
+  if (isEditingVehicle.value)
+    return '可修改车牌、昵称、车型与容量，'
+  return '输入车牌号并确认动力类型，之后的加油、充电记录'
+})
+const heroSubB = computed(() => {
+  if (isEditingVehicle.value)
+    return '保存后立即生效，历史记录不受影响。'
+  return '都会归到这辆车名下。'
+})
+
+const normalizedPlate = computed(() => normalizePlate(plateInput.value))
+const plateValid = computed(() => isValidPlate(normalizedPlate.value))
+
+// 车牌输入变化时按位数自动推荐动力类型；用户仍可手动改
+watch(normalizedPlate, (value) => {
+  if (skipNextInfer) {
+    skipNextInfer = false
+    return
+  }
+  const inferred = inferVehicleType(value)
+  if (inferred != null)
+    selectedType.value = inferred
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+})
+
+onLoad((options: any) => {
+  const editId = options != null && options.edit != null ? String(options.edit) : ''
+  if (editId !== '') {
+    let target: Vehicle | null = null
+    const list = store.vehicles
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === editId) {
+        target = list[i]
+        break
+      }
+    }
+    if (target == null) {
+      uni.showToast({ title: '车辆不存在或已删除', icon: 'none' })
+      setTimeout(() => {
+        uni.reLaunch({ url: store.currentVehicle != null ? routes.home : routes.entry })
+      }, 420)
+      return
+    }
+    editingVehicleId.value = target.id
+    adding.value = true
+    skipNextInfer = true
+    plateInput.value = formatPlate(target.plate)
+    selectedType.value = target.type
+    nicknameInput.value = target.nickname
+    modelInput.value = target.model
+    capacityInput.value = target.capacity > 0 ? String(target.capacity) : ''
+    return
+  }
+  adding.value = options != null && options.from === ENTRY_FROM_ADD
+})
+
+onPageShow(() => {
+  if (entering)
+    return
+  // 不是来新增车辆且车库里已有车：直接回到记录首页
+  if (!adding.value && store.currentVehicle != null) {
+    uni.reLaunch({ url: routes.home })
+    return
+  }
+  ready.value = true
+})
+
+const plateBoxClass = computed(() => {
+  if (selectedType.value === 'ev')
+    return 'plate-box plate-box--ev'
+  if (selectedType.value === 'fuel')
+    return 'plate-box plate-box--fuel'
+  return 'plate-box plate-box--neutral'
+})
+
+const plateStatus = computed(() => {
+  if (plateInput.value === '')
+    return '请输入车牌号，7 位燃油蓝牌或 8 位新能源绿牌'
+  if (!plateValid.value)
+    return '车牌格式不对，请检查省份简称、字母与位数'
+  if (selectedType.value === 'ev')
+    return '8 位新能源车牌 · 推荐电耗模式（可手动修改）'
+  return '7 位燃油车牌 · 推荐油耗模式（可手动修改）'
+})
+
+const plateHintClass = computed(() => {
+  if (plateInput.value === '')
+    return 'hint-text'
+  if (!plateValid.value)
+    return 'hint-text hint-text--error'
+  return selectedType.value === 'ev' ? 'hint-text hint-text--ev' : 'hint-text hint-text--fuel'
+})
+
+const hintDotClass = computed(() => {
+  if (plateInput.value === '')
+    return 'hint-dot hint-dot--idle'
+  if (!plateValid.value)
+    return 'hint-dot hint-dot--error'
+  return selectedType.value === 'ev' ? 'hint-dot hint-dot--ev' : 'hint-dot hint-dot--fuel'
+})
+
+const ctaReady = computed(() => plateValid.value && selectedType.value != null)
+
+const ctaText = computed(() => {
+  if (!plateValid.value)
+    return '先输入正确的车牌号'
+  if (selectedType.value == null)
+    return '请选择动力类型'
+  if (isEditingVehicle.value)
+    return '保存车辆资料'
+  return adding.value ? '添加车辆并切换过去' : '添加车辆并开始记录'
+})
+
+const ctaClass = computed(() => ctaReady.value ? 'cta-btn cta-btn--ready' : 'cta-btn cta-btn--disabled')
+
+const arrowClass = computed(() => {
+  if (!ctaReady.value)
+    return 'cta-arrow cta-arrow--disabled'
+  return selectedType.value === 'ev' ? 'cta-arrow cta-arrow--ev' : 'cta-arrow cta-arrow--fuel'
+})
+
+const ctaSub = computed(() => {
+  return '纯本地模式 · 车辆与记录自动保存在本机 · 不上传服务器'
+})
+
+function eventValue(e: any): string {
+  return e != null && e.detail != null && e.detail.value != null ? String(e.detail.value) : ''
+}
+
+function onPlateInput(e: any) {
+  plateInput.value = eventValue(e).slice(0, 10)
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+}
+
+/** 失焦时顺手规范化：去空格 / 圆点并转大写 */
+function onPlateBlur() {
+  if (plateInput.value !== '')
+    plateInput.value = normalizePlate(plateInput.value)
+}
+
+function chooseType(type: EnergyMode) {
+  if (typeLocked.value && selectedType.value !== type) {
+    uni.showToast({ title: '这辆车已有记录，动力类型不可修改', icon: 'none' })
+    return
+  }
+  selectedType.value = type
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+}
+
+function onNicknameInput(e: any) {
+  nicknameInput.value = eventValue(e).slice(0, 16)
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+}
+
+function onModelInput(e: any) {
+  modelInput.value = eventValue(e).slice(0, 24)
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+}
+
+/** 容量只保留最多 3 位整数 + 1 位小数 */
+function onCapacityInput(e: any) {
+  let text = eventValue(e).replace(/[^\d.]/g, '')
+  const dot = text.indexOf('.')
+  if (dot >= 0) {
+    const intPart = text.slice(0, dot).slice(0, 3)
+    const decPart = text.slice(dot + 1).replace(/\./g, '').slice(0, 1)
+    text = dot === 0 ? `0.${decPart}` : `${intPart}.${decPart}`
+  }
+  else {
+    text = text.slice(0, 3)
+  }
+  capacityInput.value = text
+  if (errorMsg.value !== '')
+    errorMsg.value = ''
+}
+
+function goBack() {
+  const pages = getCurrentPages()
+  if (pages.length > 1) {
+    uni.navigateBack()
+    return
+  }
+  if (store.currentVehicle != null)
+    uni.reLaunch({ url: routes.home })
+}
+
+function confirmAdd() {
+  if (entering)
+    return
+  if (!plateValid.value) {
+    errorMsg.value = '请输入正确的车牌号，如 粤B12345 或 粤BD12345'
+    uni.showToast({ title: '请输入正确的车牌号', icon: 'none' })
+    return
+  }
+  if (selectedType.value == null) {
+    errorMsg.value = '请选择动力类型：油耗（燃油车）或电耗（新能源车）'
+    uni.showToast({ title: '请先选择动力类型', icon: 'none' })
+    return
+  }
+
+  let capacity = 0
+  const capacityRaw = capacityInput.value.trim()
+  if (capacityRaw !== '') {
+    const parsed = parseFloat(capacityRaw)
+    if (isNaN(parsed) || parsed < 0 || parsed > 500) {
+      errorMsg.value = '容量请填写 0–500 之间的数字'
+      uni.showToast({ title: '容量需在 0–500 之间', icon: 'none' })
+      return
+    }
+    capacity = parsed
+  }
+
+  if (isEditingVehicle.value && editingVehicle.value != null) {
+    const updated = store.updateVehicle(editingVehicle.value.id, {
+      plate: normalizedPlate.value,
+      type: selectedType.value,
+      nickname: nicknameInput.value,
+      model: modelInput.value,
+      capacity,
+    })
+    if (!updated.success) {
+      errorMsg.value = updated.message
+      uni.showToast({ title: updated.message, icon: 'none' })
+      return
+    }
+    entering = true
+    const saved = store.persistError === ''
+    if (saved)
+      uni.showToast({ title: '车辆资料已保存', icon: 'success', duration: 900 })
+    else
+      uni.showToast({ title: '已保存，但本机存储写入失败', icon: 'none', duration: 1600 })
+    setTimeout(() => {
+      const pages = getCurrentPages()
+      if (pages.length > 1)
+        uni.navigateBack()
+      else
+        uni.reLaunch({ url: store.currentVehicle != null ? routes.home : routes.mine })
+    }, 480)
+    return
+  }
+
+  const result = store.addVehicle(normalizedPlate.value, selectedType.value, {
+    nickname: nicknameInput.value,
+    model: modelInput.value,
+    capacity,
+  })
+  if (!result.success) {
+    errorMsg.value = result.message
+    uni.showToast({ title: result.message, icon: 'none' })
+    return
+  }
+
+  entering = true
+  const saved = store.persistError === ''
+  uni.reLaunch({
+    url: routes.home,
+    success: () => {
+      if (!saved)
+        uni.showToast({ title: '本机存储不可用，本次车辆仅当前会话有效', icon: 'none', duration: 1800 })
+    },
+  })
+}
+</script>
+
+<template>
+  <view :class="store.theme === 'dark' ? 'page page--dark' : 'page'">
+    <view v-if="ready" class="content">
+      <!-- 顶部品牌栏 -->
+      <view class="topbar">
+        <view class="topbar-left">
+          <view v-if="adding" class="back-btn" @click="goBack">
+            <view class="chevron-left" />
+          </view>
+          <image class="brand-logo" src="/static/logo.png" mode="aspectFit" />
+          <view class="brand-text">
+            <text class="brand-name">
+              油电记
+            </text>
+            <text class="brand-en">
+              MILELOG
+            </text>
+          </view>
+        </view>
+
+        <view class="local-pill">
+          <view class="local-dot" />
+          <text class="local-pill-text">
+            纯本地模式
+          </text>
+        </view>
+      </view>
+
+      <!-- 主视觉 -->
+      <view class="hero">
+        <view class="hero-kicker">
+          <view class="kicker-line" />
+          <text class="hero-kicker-text">
+            {{ heroKicker }}
+          </text>
+        </view>
+        <view class="hero-title">
+          <text class="hero-title-line">
+            {{ heroLineA }}
+          </text>
+          <view class="hero-title-row">
+            <text class="hero-title-line">
+              {{ heroLineB }}
+            </text>
+            <view class="hero-dot" />
+          </view>
+        </view>
+        <view class="hero-sub">
+          <text class="hero-sub-line">
+            {{ heroSubA }}
+          </text>
+          <text class="hero-sub-line">
+            {{ heroSubB }}
+          </text>
+        </view>
+      </view>
+
+      <!-- 车辆登记卡 -->
+      <view class="vehicle-card">
+        <view class="card-head">
+          <text class="card-title">
+            车牌号码
+          </text>
+          <view class="step-pill">
+            <text class="step-text">
+              STEP 01
+            </text>
+          </view>
+        </view>
+
+        <!-- 车牌样式输入框：颜色随动力类型变化 -->
+        <view :class="plateBoxClass">
+          <view class="plate-bolt plate-bolt--left" />
+          <view class="plate-bolt plate-bolt--right" />
+          <input
+            class="plate-input"
+            type="text"
+            :value="plateInput"
+            maxlength="10"
+            placeholder="粤B12345"
+            placeholder-class="plate-placeholder"
+            @input="onPlateInput"
+            @blur="onPlateBlur"
+          />
+        </view>
+
+        <view class="plate-hint">
+          <view :class="hintDotClass" />
+          <text :class="plateHintClass">
+            {{ plateStatus }}
+          </text>
+        </view>
+
+        <view class="card-divider" />
+
+        <!-- 动力类型 -->
+        <view class="type-head">
+          <text class="type-title">
+            动力类型
+          </text>
+          <text class="type-note">
+            {{ typeLocked ? '已有记录，动力类型不可修改' : '按车牌位数自动推荐，可手动修改' }}
+          </text>
+        </view>
+
+        <view class="type-row">
+          <view class="type-option" :class="selectedType === 'fuel' ? 'type-option--fuel-active' : ''" @click="chooseType('fuel')">
+            <view class="type-icon type-icon--fuel">
+              <image class="type-icon-img" src="/static/icons/fuel.png" mode="aspectFit" />
+            </view>
+            <view class="type-text">
+              <text class="type-name">
+                油耗
+              </text>
+              <text class="type-sub">
+                燃油车 · 加油
+              </text>
+            </view>
+            <view class="type-radio" :class="selectedType === 'fuel' ? 'type-radio--fuel' : ''">
+              <text v-if="selectedType === 'fuel'" class="type-radio-mark">
+                ✓
+              </text>
+            </view>
+          </view>
+
+          <view class="type-option" :class="selectedType === 'ev' ? 'type-option--ev-active' : ''" @click="chooseType('ev')">
+            <view class="type-icon type-icon--ev">
+              <image class="type-icon-img" src="/static/icons/ev.png" mode="aspectFit" />
+            </view>
+            <view class="type-text">
+              <text class="type-name">
+                电耗
+              </text>
+              <text class="type-sub">
+                新能源 · 充电
+              </text>
+            </view>
+            <view class="type-radio" :class="selectedType === 'ev' ? 'type-radio--ev' : ''">
+              <text v-if="selectedType === 'ev'" class="type-radio-mark">
+                ✓
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <view v-if="errorMsg !== ''" class="form-error">
+          <view class="form-error-dot" />
+          <text class="form-error-text">
+            {{ errorMsg }}
+          </text>
+        </view>
+
+        <view class="card-divider" />
+
+        <!-- 车辆资料（选填） -->
+        <view class="type-head">
+          <text class="type-title">
+            车辆资料
+          </text>
+          <text class="profile-note">
+            选填 · 用于区分车辆与容量参考
+          </text>
+        </view>
+
+        <view class="profile-item">
+          <text class="profile-label">
+            昵称
+          </text>
+          <view class="profile-field">
+            <input
+              class="profile-input"
+              type="text"
+              :value="nicknameInput"
+              maxlength="16"
+              placeholder="不填则显示车牌号"
+              placeholder-class="entry-placeholder"
+              @input="onNicknameInput"
+            />
+          </view>
+        </view>
+
+        <view class="profile-item">
+          <text class="profile-label">
+            车型
+          </text>
+          <view class="profile-field">
+            <input
+              class="profile-input"
+              type="text"
+              :value="modelInput"
+              maxlength="24"
+              placeholder="例如：比亚迪 汉 DM-i"
+              placeholder-class="entry-placeholder"
+              @input="onModelInput"
+            />
+          </view>
+        </view>
+
+        <view class="profile-item">
+          <text class="profile-label">
+            {{ capacityLabel }}
+          </text>
+          <view class="profile-field">
+            <input
+              class="profile-input num"
+              type="digit"
+              :value="capacityInput"
+              maxlength="5"
+              :placeholder="capacityPlaceholder"
+              placeholder-class="entry-placeholder"
+              @input="onCapacityInput"
+            />
+            <text class="profile-unit">
+              {{ capacityUnit }}
+            </text>
+          </view>
+        </view>
+
+        <view class="store-note">
+          <view class="store-note-dot" />
+          <text class="store-note-text">
+            车辆会保存在本机车库（最多 12 辆）。昵称留空时界面按车牌号显示，资料可随时在「我的 → 我的车辆 → 编辑资料」修改。纯本地模式：数据只保存在当前设备，不上传服务器。
+          </text>
+        </view>
+      </view>
+
+      <!-- 底部确认栏 -->
+      <view class="cta-dock">
+        <view class="cta-inner">
+          <view :class="ctaClass" @click="confirmAdd">
+            <text class="cta-text">
+              {{ ctaText }}
+            </text>
+            <view :class="arrowClass">
+              <text class="cta-arrow-text">
+                →
+              </text>
+            </view>
+          </view>
+          <view class="cta-sub">
+            <text class="cta-sub-text">
+              {{ ctaSub }}
+            </text>
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <!-- 启动瞬间的过渡底 -->
+    <view v-else class="splash">
+      <image class="splash-logo" src="/static/logo.png" mode="aspectFit" />
+    </view>
+  </view>
+</template>
+
+<style>
+.page {
+  position: relative;
+  width: 100%;
+  min-height: 100vh;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  background-color: #ffffff;
+}
+
+.splash {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.splash-logo {
+  width: 120rpx;
+  height: 120rpx;
+}
+
+.content {
+  box-sizing: border-box;
+  padding: calc(24rpx + var(--status-bar-height, env(safe-area-inset-top, 0px))) 40rpx 330rpx;
+}
+
+/* ---------- 顶部 ---------- */
+.topbar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar-left {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.back-btn {
+  width: 64rpx;
+  height: 64rpx;
+  margin-right: 16rpx;
+  border-radius: 32rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #e8e2d6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.chevron-left {
+  width: 14rpx;
+  height: 14rpx;
+  border-left: 3rpx solid #17251f;
+  border-bottom: 3rpx solid #17251f;
+  transform: rotate(45deg);
+  margin-left: 6rpx;
+}
+
+.brand-logo {
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 18rpx;
+}
+
+.brand-text {
+  margin-left: 16rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.brand-name {
+  font-size: 34rpx;
+  line-height: 40rpx;
+  font-weight: 700;
+  letter-spacing: 2rpx;
+  color: #17251f;
+}
+
+.brand-en {
+  margin-top: 2rpx;
+  font-size: 17rpx;
+  line-height: 22rpx;
+  font-weight: 600;
+  letter-spacing: 4rpx;
+  color: #9a9385;
+}
+
+.local-pill {
+  height: 64rpx;
+  padding: 0 24rpx;
+  border-radius: 32rpx;
+  background-color: rgba(255, 253, 248, 0.86);
+  border: 2rpx solid #e8e2d6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.local-dot {
+  width: 12rpx;
+  height: 12rpx;
+  border-radius: 6rpx;
+  background-color: #0c9b82;
+  margin-right: 10rpx;
+}
+
+.local-pill-text {
+  font-size: 24rpx;
+  font-weight: 600;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+/* ---------- 主视觉 ---------- */
+.hero {
+  margin-top: 48rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-kicker {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.kicker-line {
+  width: 36rpx;
+  height: 2rpx;
+  background-color: #17251f;
+  opacity: 0.35;
+  margin-right: 14rpx;
+}
+
+.hero-kicker-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  letter-spacing: 4rpx;
+  color: #7a857d;
+}
+
+.hero-title {
+  margin-top: 22rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-title-line {
+  font-size: 68rpx;
+  line-height: 1.2;
+  font-weight: 800;
+  letter-spacing: -2rpx;
+  color: #17251f;
+}
+
+.hero-title-row {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.hero-dot {
+  width: 22rpx;
+  height: 22rpx;
+  border-radius: 11rpx;
+  margin-left: 10rpx;
+  margin-bottom: 16rpx;
+  background-color: #17251f;
+}
+
+.hero-sub {
+  margin-top: 24rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.hero-sub-line {
+  font-size: 26rpx;
+  line-height: 1.68;
+  color: #66736b;
+  letter-spacing: 0.5rpx;
+}
+
+/* ---------- 车辆登记卡 ---------- */
+.vehicle-card {
+  margin-top: 36rpx;
+  padding: 30rpx;
+  border-radius: 42rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 22rpx 54rpx rgba(23, 37, 31, 0.08);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: visible;
+}
+
+.card-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.card-title {
+  font-size: 28rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.step-pill {
+  height: 38rpx;
+  padding: 0 16rpx;
+  border-radius: 19rpx;
+  background-color: #f4efe6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.step-text {
+  font-size: 18rpx;
+  line-height: 24rpx;
+  font-weight: 700;
+  letter-spacing: 2rpx;
+  color: #8f897c;
+}
+
+.plate-box {
+  position: relative;
+  margin-top: 20rpx;
+  height: 136rpx;
+  padding: 0 50rpx;
+  border-radius: 28rpx;
+  border: 4rpx solid rgba(255, 255, 255, 0.32);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  box-shadow: 0 16rpx 30rpx rgba(23, 37, 31, 0.18);
+}
+
+.plate-box--neutral {
+  background-color: #17251f;
+}
+
+.plate-box--fuel {
+  background-color: #e8623a;
+  box-shadow: 0 16rpx 30rpx rgba(232, 98, 58, 0.26);
+}
+
+.plate-box--ev {
+  background-color: #0c9b82;
+  box-shadow: 0 16rpx 30rpx rgba(12, 155, 130, 0.26);
+}
+
+.plate-bolt {
+  position: absolute;
+  top: 50%;
+  width: 16rpx;
+  height: 16rpx;
+  margin-top: -8rpx;
+  border-radius: 8rpx;
+  background-color: rgba(255, 255, 255, 0.45);
+}
+
+.plate-bolt--left {
+  left: 22rpx;
+}
+
+.plate-bolt--right {
+  right: 22rpx;
+}
+
+.plate-input {
+  flex: 1;
+  min-width: 0;
+  height: 112rpx;
+  line-height: 112rpx;
+  font-size: 52rpx;
+  font-weight: 800;
+  letter-spacing: 6rpx;
+  color: #ffffff;
+  text-align: center;
+  background-color: transparent;
+}
+
+.plate-placeholder {
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 38rpx;
+  font-weight: 600;
+  letter-spacing: 3rpx;
+}
+
+.plate-hint {
+  margin-top: 18rpx;
+  padding: 0 4rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.hint-dot {
+  width: 10rpx;
+  height: 10rpx;
+  border-radius: 5rpx;
+  margin-right: 10rpx;
+  margin-top: 10rpx;
+  flex-shrink: 0;
+}
+
+.hint-dot--idle {
+  background-color: #c5beaf;
+}
+
+.hint-dot--error {
+  background-color: #c44737;
+}
+
+.hint-dot--fuel {
+  background-color: #e8623a;
+}
+
+.hint-dot--ev {
+  background-color: #0c9b82;
+}
+
+.hint-text {
+  flex: 1;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #918a7d;
+}
+
+.hint-text--error {
+  color: #c44737;
+}
+
+.hint-text--fuel {
+  color: #b04a27;
+}
+
+.hint-text--ev {
+  color: #087866;
+}
+
+.card-divider {
+  height: 2rpx;
+  margin: 24rpx 0 22rpx;
+  background-color: #f0ebe1;
+}
+
+.type-head {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.type-title {
+  font-size: 27rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+.type-note {
+  margin-left: 12rpx;
+  font-size: 20rpx;
+  line-height: 30rpx;
+  color: #969083;
+  text-align: right;
+}
+
+.profile-note {
+  margin-left: 12rpx;
+  font-size: 20rpx;
+  line-height: 30rpx;
+  color: #969083;
+  text-align: right;
+}
+
+.type-row {
+  margin-top: 18rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.type-option {
+  flex: 1;
+  min-width: 0;
+  height: 112rpx;
+  padding: 0 14rpx;
+  border-radius: 28rpx;
+  border: 3rpx solid #ebe5da;
+  background-color: #faf7f0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.type-option + .type-option {
+  margin-left: 16rpx;
+}
+
+.type-option--fuel-active {
+  border-color: #e8623a;
+  background-color: #fce7db;
+  box-shadow: 0 12rpx 26rpx rgba(232, 98, 58, 0.14);
+}
+
+.type-option--ev-active {
+  border-color: #0c9b82;
+  background-color: #ddf3ed;
+  box-shadow: 0 12rpx 26rpx rgba(12, 155, 130, 0.14);
+}
+
+.type-icon {
+  flex-shrink: 0;
+  width: 62rpx;
+  height: 62rpx;
+  border-radius: 20rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.type-icon--fuel {
+  background-color: #fce7dd;
+}
+
+.type-icon--ev {
+  background-color: #ddf2ec;
+}
+
+.type-icon-img {
+  width: 34rpx;
+  height: 34rpx;
+}
+
+.type-text {
+  flex: 1;
+  min-width: 0;
+  margin-left: 10rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.type-name {
+  font-size: 28rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.type-sub {
+  margin-top: 2rpx;
+  font-size: 19rpx;
+  line-height: 26rpx;
+  color: #7a857d;
+  white-space: nowrap;
+}
+
+.type-radio {
+  flex-shrink: 0;
+  width: 34rpx;
+  height: 34rpx;
+  margin-left: 8rpx;
+  box-sizing: border-box;
+  border-radius: 17rpx;
+  border: 2rpx solid #d8d1c4;
+  background-color: #ffffff;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.type-radio--fuel {
+  border-color: #e8623a;
+  background-color: #e8623a;
+}
+
+.type-radio--ev {
+  border-color: #0c9b82;
+  background-color: #0c9b82;
+}
+
+.type-radio-mark {
+  font-size: 22rpx;
+  line-height: 26rpx;
+  font-weight: 700;
+  color: #ffffff;
+  text-align: center;
+}
+
+.form-error {
+  margin-top: 18rpx;
+  padding: 16rpx 20rpx;
+  border-radius: 20rpx;
+  background-color: #fdece7;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.form-error-dot {
+  width: 10rpx;
+  height: 10rpx;
+  border-radius: 5rpx;
+  background-color: #d2503f;
+  margin-right: 12rpx;
+  flex-shrink: 0;
+}
+
+.form-error-text {
+  flex: 1;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #b64332;
+}
+
+.store-note {
+  margin-top: 22rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.store-note-dot {
+  width: 8rpx;
+  height: 8rpx;
+  margin-top: 12rpx;
+  margin-right: 10rpx;
+  border-radius: 4rpx;
+  background-color: #b9b1a2;
+  flex-shrink: 0;
+}
+
+.store-note-text {
+  flex: 1;
+  font-size: 20rpx;
+  line-height: 32rpx;
+  color: #928b7e;
+}
+
+/* ---------- 底部 CTA ---------- */
+.cta-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  padding: 56rpx 40rpx calc(24rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  background-color: #ffffff;
+}
+
+.cta-inner {
+  display: flex;
+  flex-direction: column;
+}
+
+.cta-btn {
+  height: 108rpx;
+  border-radius: 36rpx;
+  padding: 0 20rpx 0 40rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+}
+
+.cta-btn--ready {
+  background-color: #17251f;
+  box-shadow: 0 16rpx 36rpx rgba(23, 37, 31, 0.22);
+}
+
+.cta-btn--disabled {
+  background-color: #d9d3c7;
+}
+
+.cta-text {
+  font-size: 30rpx;
+  line-height: 40rpx;
+  font-weight: 600;
+  color: #fffdf8;
+  letter-spacing: 0.5rpx;
+}
+
+.cta-btn--disabled .cta-text {
+  color: #8f897c;
+}
+
+.cta-arrow {
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 32rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.cta-arrow--fuel {
+  background-color: #ef744b;
+}
+
+.cta-arrow--ev {
+  background-color: #1db697;
+}
+
+.cta-arrow--disabled {
+  background-color: rgba(255, 255, 255, 0.55);
+}
+
+.cta-arrow-text {
+  font-size: 32rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.cta-arrow--disabled .cta-arrow-text {
+  color: #b1aa9c;
+}
+
+.cta-sub {
+  margin-top: 18rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.cta-sub-text {
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #898274;
+  text-align: center;
+}
+
+/* ---------- 车辆资料（选填） ---------- */
+.profile-item {
+  margin-top: 18rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.profile-label {
+  width: 132rpx;
+  flex-shrink: 0;
+  font-size: 23rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: #4d5c53;
+}
+
+.profile-field {
+  flex: 1;
+  min-width: 0;
+  height: 80rpx;
+  padding: 0 20rpx;
+  border-radius: 22rpx;
+  background-color: #f6f2e9;
+  border: 2rpx solid transparent;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.profile-input {
+  flex: 1;
+  min-width: 0;
+  height: 76rpx;
+  line-height: 76rpx;
+  font-size: 25rpx;
+  font-weight: 600;
+  color: #17251f;
+  background-color: transparent;
+  border: none;
+}
+
+.profile-unit {
+  flex-shrink: 0;
+  margin-left: 10rpx;
+  font-size: 21rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #8a9188;
+}
+
+.entry-placeholder {
+  color: #b6afa1;
+  font-weight: 500;
+  font-size: 23rpx;
+}
+</style>

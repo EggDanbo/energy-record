@@ -1,0 +1,1357 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import AppTabBar from '@/components/AppTabBar.uvue'
+import { useAppStore } from '@/store/app.ts'
+import type { ChargeType, EnergyMode, EnergyRecord } from '@/types/index.ts'
+import { currentMonthKey, formatMonthTitle, monthKey } from '@/utils/date.ts'
+import {
+  analyzeEnergy,
+  inferChargeType,
+  type EnergyAnalysis,
+} from '@/utils/energy.ts'
+import {
+  formatAmount,
+  formatConsumption,
+  formatCostPerKm,
+  formatInt,
+  formatMoney,
+} from '@/utils/format.ts'
+import { routes } from '@/utils/routes.ts'
+import {
+  energyLabel,
+  formatPlate,
+  normalizeVehicleNickname,
+  vehicleDisplayName,
+  vehicleSpecText,
+  vehicleTypeLabel,
+} from '@/utils/vehicle.ts'
+
+interface MonthStat {
+  key: string
+  title: string
+  shortLabel: string
+  cost: number
+  costText: string
+  count: number
+  distance: number
+  settledKm: number
+  energy: number
+  avgText: string
+  hasAvg: boolean
+  isCurrent: boolean
+}
+
+interface ChartColumn {
+  key: string
+  shortLabel: string
+  valueText: string
+  height: number
+  isCurrent: boolean
+}
+
+interface MethodStat {
+  key: ChargeType
+  label: string
+  count: number
+  amountText: string
+  costText: string
+  avgPriceText: string
+  share: number
+  width: number
+}
+
+interface StationStat {
+  name: string
+  count: number
+  amountText: string
+  cost: number
+  costText: string
+  width: number
+}
+
+const store = useAppStore()
+let redirecting = false
+
+function ensureMode() {
+  if (store.currentVehicle == null && !redirecting) {
+    redirecting = true
+    uni.reLaunch({ url: routes.entry })
+  }
+}
+
+onLoad(() => {
+  ensureMode()
+})
+
+onPageShow(() => {
+  ensureMode()
+})
+
+const currentVehicle = computed(() => store.currentVehicle)
+const currentName = computed(() => {
+  const vehicle = currentVehicle.value
+  return vehicle == null ? '' : vehicleDisplayName(vehicle)
+})
+const isEv = computed(() => store.mode === 'ev')
+const mode = computed<EnergyMode>(() => isEv.value ? 'ev' : 'fuel')
+const energyUnit = computed(() => isEv.value ? 'kWh' : 'L')
+const consumeUnit = computed(() => isEv.value ? 'kWh/100km' : 'L/100km')
+const actionWord = computed(() => isEv.value ? '充电' : '加油')
+const stationWord = computed(() => isEv.value ? '充电站' : '加油站')
+
+const headerSub = computed(() => {
+  const vehicle = currentVehicle.value
+  if (vehicle == null)
+    return ''
+  const parts: string[] = []
+  parts.push(`${vehicleTypeLabel(vehicle.type)} · ${energyLabel(vehicle.type)}`)
+  const spec = vehicleSpecText(vehicle)
+  if (spec !== '')
+    parts.push(spec)
+  let text = ''
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0)
+      text += ' · '
+    text += parts[i]
+  }
+  return text
+})
+
+const records = computed<EnergyRecord[]>(() => store.vehicleRecords)
+const recordsAsc = computed<EnergyRecord[]>(() => records.value.slice().reverse())
+const analysis = computed<EnergyAnalysis>(() => analyzeEnergy(recordsAsc.value, mode.value))
+const totalCount = computed(() => records.value.length)
+
+const overview = computed(() => {
+  const raw = records.value
+  let totalCost = 0
+  let totalAmount = 0
+  let firstDate = ''
+  let lastDate = ''
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    totalCost += r.cost
+    totalAmount += r.amount
+  }
+  if (recordsAsc.value.length > 0) {
+    firstDate = recordsAsc.value[0].date
+    lastDate = recordsAsc.value[recordsAsc.value.length - 1].date
+  }
+  const result = analysis.value
+  const avg = result.avgConsumption
+  const settledKm = result.settledDistance
+  const avgPerKm = settledKm > 0 ? result.settledCost / settledKm : null
+  return {
+    totalCostText: formatMoney(totalCost),
+    totalAmountText: `${formatAmount(totalAmount)} ${energyUnit.value}`,
+    avgText: avg == null ? '--' : formatConsumption(avg),
+    hasAvg: avg != null,
+    avgPerKmText: avgPerKm == null ? '--' : `¥${formatCostPerKm(avgPerKm)}`,
+    hasPerKm: avgPerKm != null,
+    distanceText: formatInt(settledKm),
+    hasDistance: settledKm > 0,
+    countText: `${totalCount.value} 笔`,
+    rangeText: firstDate === '' ? '' : `${firstDate.slice(0, 7)} 至 ${lastDate.slice(0, 7)}`,
+    pendingCount: isEv.value ? 0 : result.pendingCount,
+  }
+})
+
+/** 按月聚合：支出 / 笔数 / 里程 / 已结算平均能耗 */
+const monthStats = computed<MonthStat[]>(() => {
+  const raw = recordsAsc.value
+  const metrics = analysis.value.metrics
+  const curKey = currentMonthKey()
+  const order: string[] = []
+  const map: { [key: string]: MonthStat } = {}
+  let prevOdo: number | null = null
+
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    let delta = 0
+    if (prevOdo != null) {
+      const d = r.odometer - prevOdo
+      if (d > 0)
+        delta = d
+    }
+    prevOdo = r.odometer
+
+    const key = monthKey(r.date)
+    let month = map[key]
+    if (month == null) {
+      order.push(key)
+      month = {
+        key,
+        title: formatMonthTitle(key, curKey),
+        shortLabel: `${Number(key.slice(5))}月`,
+        cost: 0,
+        costText: '0.00',
+        count: 0,
+        distance: 0,
+        settledKm: 0,
+        energy: 0,
+        avgText: '--',
+        hasAvg: false,
+        isCurrent: key === curKey,
+      }
+      map[key] = month
+    }
+    month.cost += r.cost
+    month.count += 1
+    month.distance += delta
+    const metric = metrics[i]
+    if (metric.hasConsumption) {
+      month.energy += metric.segmentEnergy
+      month.settledKm += metric.segmentKm
+    }
+  }
+
+  const rows: MonthStat[] = []
+  for (let i = 0; i < order.length; i++) {
+    const month = map[order[i]]
+    month.costText = formatMoney(month.cost)
+    if (month.settledKm > 0) {
+      month.hasAvg = true
+      month.avgText = formatConsumption((month.energy / month.settledKm) * 100)
+    }
+    rows.push(month)
+  }
+  rows.sort((a: MonthStat, b: MonthStat) => a.key < b.key ? 1 : -1)
+  return rows
+})
+
+/** 近 6 个自然月支出柱状图 */
+const monthlyChart = computed<ChartColumn[]>(() => {
+  const rows = monthStats.value
+  const now = new Date()
+  const keys: string[] = []
+  const labels: string[] = []
+  for (let i = 5; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth() - i, 1)
+    const m = d.getMonth() + 1
+    keys.push(`${d.getFullYear()}-${m < 10 ? '0' + m : String(m)}`)
+    labels.push(`${m}月`)
+  }
+  const curKey = keys[keys.length - 1]
+  let maxCost = 0
+  const costs: number[] = []
+  for (let i = 0; i < keys.length; i++) {
+    let cost = 0
+    for (let j = 0; j < rows.length; j++) {
+      if (rows[j].key === keys[i]) {
+        cost = rows[j].cost
+        break
+      }
+    }
+    costs.push(cost)
+    if (cost > maxCost)
+      maxCost = cost
+  }
+  const cols: ChartColumn[] = []
+  for (let i = 0; i < keys.length; i++) {
+    const cost = costs[i]
+    let height = 0
+    if (cost > 0 && maxCost > 0)
+      height = Math.max(7, Math.round((cost / maxCost) * 100))
+    cols.push({
+      key: keys[i],
+      shortLabel: labels[i],
+      valueText: cost > 0 ? `¥${formatInt(Math.round(cost))}` : '',
+      height,
+      isCurrent: keys[i] === curKey,
+    })
+  }
+  return cols
+})
+
+/** 电耗：按充电方式分布（次数 / 电量 / 花费） */
+const methodStats = computed<MethodStat[]>(() => {
+  if (!isEv.value)
+    return []
+  const order: ChargeType[] = ['home', 'fast', 'super']
+  const totals: { [key: string]: { count: number; amount: number; cost: number } } = {}
+  for (let i = 0; i < order.length; i++)
+    totals[order[i]] = { count: 0, amount: 0, cost: 0 }
+  const raw = recordsAsc.value
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    const key: ChargeType = r.chargeType == null ? inferChargeType(r.station) : r.chargeType
+    const item = totals[key]
+    if (item == null)
+      continue
+    item.count += 1
+    item.amount += r.amount
+    item.cost += r.cost
+  }
+  const list: MethodStat[] = []
+  const maxCount = raw.length > 0 ? raw.length : 1
+  for (let i = 0; i < order.length; i++) {
+    const key = order[i]
+    const item = totals[key]
+    if (item.count === 0)
+      continue
+    const label = key === 'home' ? '家充' : (key === 'super' ? '超充' : '快充')
+    const share = Math.round((item.count / maxCount) * 100)
+    list.push({
+      key,
+      label,
+      count: item.count,
+      amountText: formatAmount(item.amount),
+      costText: formatMoney(item.cost),
+      avgPriceText: item.amount > 0 ? formatMoney(item.cost / item.amount) : '--',
+      share,
+      width: Math.max(8, share),
+    })
+  }
+  return list
+})
+
+/** 常用站点 TOP 5（按花费降序） */
+const stationStats = computed<StationStat[]>(() => {
+  const order: string[] = []
+  const map: { [name: string]: { count: number; amount: number; cost: number } } = {}
+  const raw = recordsAsc.value
+  for (let i = 0; i < raw.length; i++) {
+    const r = raw[i]
+    const name = r.station.trim() === '' ? '未填写站点' : r.station.trim()
+    let item = map[name]
+    if (item == null) {
+      order.push(name)
+      item = { count: 0, amount: 0, cost: 0 }
+      map[name] = item
+    }
+    item.count += 1
+    item.amount += r.amount
+    item.cost += r.cost
+  }
+  const sorted = order.slice().sort((a: string, b: string) => {
+    if (map[b].cost !== map[a].cost)
+      return map[b].cost - map[a].cost
+    return map[b].count - map[a].count
+  })
+  const rows: StationStat[] = []
+  let maxCost = 0
+  const top = sorted.slice(0, 5)
+  for (let i = 0; i < top.length; i++) {
+    if (map[top[i]].cost > maxCost)
+      maxCost = map[top[i]].cost
+  }
+  for (let i = 0; i < top.length; i++) {
+    const name = top[i]
+    const item = map[name]
+    const width = maxCost > 0 ? Math.max(8, Math.round((item.cost / maxCost) * 100)) : 0
+    rows.push({
+      name,
+      count: item.count,
+      amountText: formatAmount(item.amount),
+      cost: item.cost,
+      costText: formatMoney(item.cost),
+      width,
+    })
+  }
+  return rows
+})
+
+function chooseVehicle() {
+  const list = store.vehicles
+  if (list.length <= 1)
+    return
+  const names: string[] = []
+  for (let i = 0; i < list.length; i++) {
+    const v = list[i]
+    const nick = normalizeVehicleNickname(v.nickname)
+    names.push(nick !== '' ? `${nick}（${formatPlate(v.plate)}）` : formatPlate(v.plate))
+  }
+  uni.showActionSheet({
+    itemList: names,
+    success: (res) => {
+      const idx = res.tapIndex
+      if (idx == null || idx < 0 || idx >= list.length)
+        return
+      const vehicle = list[idx]
+      if (vehicle.id === store.currentVehicleId)
+        return
+      const saved = store.setCurrentVehicle(vehicle.id)
+      if (!saved && store.persistError !== '')
+        uni.showToast({ title: '已切换，但本机保存失败', icon: 'none' })
+    },
+  })
+}
+
+function goAdd() {
+  if (store.currentVehicle == null) {
+    uni.reLaunch({ url: routes.entry })
+    return
+  }
+  uni.navigateTo({ url: routes.addRecord })
+}
+</script>
+
+<template>
+  <view :class="store.theme === 'dark' ? 'page page--dark' : 'page'">
+    <view class="content">
+      <view class="topbar">
+        <view class="topbar-left">
+          <view class="topbar-text">
+            <text class="topbar-title">
+              用车统计
+            </text>
+            <text class="topbar-sub">
+              {{ headerSub }}
+            </text>
+          </view>
+        </view>
+        <view class="mode-pill vehicle-pill" :class="isEv ? 'mode-pill--ev' : 'mode-pill--fuel'" @click="chooseVehicle">
+          <view class="vehicle-pill-dot" :class="isEv ? 'vehicle-pill-dot--ev' : 'vehicle-pill-dot--fuel'" />
+          <text class="mode-pill-text vehicle-pill-text">
+            {{ currentName }}
+          </text>
+          <view class="mode-pill-caret" :class="isEv ? 'mode-pill-caret--ev' : 'mode-pill-caret--fuel'" />
+        </view>
+      </view>
+
+      <!-- 空状态 -->
+      <view v-if="totalCount === 0" class="empty-card">
+        <view class="empty-art">
+          <view class="empty-ring empty-ring--outer" />
+          <view class="empty-ring empty-ring--inner" />
+          <view class="empty-icon-wrap" :class="isEv ? 'empty-icon-wrap--ev' : 'empty-icon-wrap--fuel'">
+            <image class="empty-icon" :src="isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+          </view>
+        </view>
+        <text class="empty-title">
+          还没有可统计的记录
+        </text>
+        <text class="empty-desc">
+          先记下一笔{{ isEv ? '充电' : '加油' }}，这里会自动汇总平均能耗、每公里成本与月度趋势。
+        </text>
+        <view class="empty-primary" @click="goAdd">
+          <text class="empty-primary-text">
+            去记一笔{{ isEv ? '电耗' : '油耗' }}
+          </text>
+        </view>
+      </view>
+
+      <!-- 统计内容 -->
+      <view v-else class="stats-body">
+        <!-- 总览卡 -->
+        <view class="overview-card" :class="isEv ? 'overview-card--ev' : 'overview-card--fuel'">
+          <view class="overview-head">
+            <text class="overview-kicker">
+              {{ isEv ? 'ELECTRIC · OVERVIEW' : 'FUEL · OVERVIEW' }}
+            </text>
+            <text class="overview-range">
+              {{ overview.rangeText }}
+            </text>
+          </view>
+          <view class="overview-main">
+            <view class="overview-main-item overview-main-item--left">
+              <text class="ov-label">
+                平均百公里{{ isEv ? '电耗' : '油耗' }}
+              </text>
+              <view class="ov-big-row">
+                <text class="ov-big num">
+                  {{ overview.avgText }}
+                </text>
+                <text class="ov-unit">
+                  {{ consumeUnit }}
+                </text>
+              </view>
+            </view>
+            <view class="ov-divider" />
+            <view class="overview-main-item">
+              <text class="ov-label">
+                累计支出
+              </text>
+              <view class="ov-big-row">
+                <text class="ov-big-small">
+                  ¥
+                </text>
+                <text class="ov-big-mid num">
+                  {{ overview.totalCostText }}
+                </text>
+              </view>
+            </view>
+          </view>
+          <view class="ov-divider-h" />
+          <view class="overview-stats">
+            <view class="ov-stat">
+              <text class="ov-stat-label">
+                累计里程
+              </text>
+              <text class="ov-stat-value num">
+                {{ overview.distanceText }} km
+              </text>
+            </view>
+            <view class="ov-stat-divider" />
+            <view class="ov-stat">
+              <text class="ov-stat-label">
+                平均每公里
+              </text>
+              <text class="ov-stat-value num">
+                {{ overview.avgPerKmText }}
+              </text>
+            </view>
+            <view class="ov-stat-divider" />
+            <view class="ov-stat">
+              <text class="ov-stat-label">
+                累计加注
+              </text>
+              <text class="ov-stat-value num">
+                {{ overview.totalAmountText }}
+              </text>
+            </view>
+            <view class="ov-stat-divider" />
+            <view class="ov-stat">
+              <text class="ov-stat-label">
+                记录
+              </text>
+              <text class="ov-stat-value num">
+                {{ overview.countText }}
+              </text>
+            </view>
+          </view>
+          <text v-if="overview.pendingCount > 0" class="overview-pending">
+            另有 {{ overview.pendingCount }} 笔未加满待结算，下次加满后计入平均油耗
+          </text>
+        </view>
+
+        <!-- 近 6 个月支出 -->
+        <view class="section-head">
+          <text class="section-title">
+            近 6 个月支出
+          </text>
+          <text class="section-hint">
+            单位：元
+          </text>
+        </view>
+        <view class="card chart-card">
+          <view class="chart-bars">
+            <view v-for="col in monthlyChart" :key="col.key" class="chart-col">
+              <text class="chart-value num">
+                {{ col.valueText }}
+              </text>
+              <view class="chart-track">
+                <view
+                  v-if="col.height > 0"
+                  class="chart-bar"
+                  :class="isEv ? 'chart-bar--ev' : 'chart-bar--fuel'"
+                  :style="{ height: col.height + '%' }"
+                />
+              </view>
+              <text class="chart-label" :class="col.isCurrent ? 'chart-label--current' : ''">
+                {{ col.shortLabel }}
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <!-- 月度明细 -->
+        <view class="section-head">
+          <text class="section-title">
+            月度明细
+          </text>
+          <text class="section-hint">
+            按记录月份汇总
+          </text>
+        </view>
+        <view class="card list-card">
+          <view v-for="(m, index) in monthStats" :key="m.key" class="month-row" :class="index > 0 ? 'month-row--line' : ''">
+            <view class="month-row-left">
+              <text class="month-row-title">
+                {{ m.title }}
+              </text>
+              <text class="month-row-sub">
+                {{ m.count }} 笔{{ m.distance > 0 ? ` · ${formatInt(m.distance)} km` : '' }}{{ m.hasAvg ? ` · 平均 ${m.avgText} ${consumeUnit}` : '' }}
+              </text>
+            </view>
+            <text class="month-row-cost num">
+              ¥{{ m.costText }}
+            </text>
+          </view>
+        </view>
+
+        <!-- 电耗：充电方式分布 -->
+        <view v-if="isEv && methodStats.length > 0">
+          <view class="section-head">
+            <text class="section-title">
+              充电方式分布
+            </text>
+            <text class="section-hint">
+              按次数占比
+            </text>
+          </view>
+          <view class="card break-card">
+            <view v-for="m in methodStats" :key="m.key" class="break-row">
+              <view class="break-head">
+                <text class="break-name">
+                  {{ m.label }}
+                </text>
+                <text class="break-value num">
+                  {{ m.share }}% · ¥{{ m.costText }}
+                </text>
+              </view>
+              <view class="break-track">
+                <view class="break-fill break-fill--ev" :style="{ width: m.width + '%' }" />
+              </view>
+              <text class="break-sub">
+                {{ m.count }} 次 · {{ m.amountText }} kWh · 均价 ¥{{ m.avgPriceText }}/kWh
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <!-- 常用站点 TOP -->
+        <view class="section-head">
+          <text class="section-title">
+            常用{{ stationWord }}
+          </text>
+          <text class="section-hint">
+            按花费 TOP 5
+          </text>
+        </view>
+        <view class="card station-card">
+          <view v-for="(s, index) in stationStats" :key="s.name" class="station-row" :class="index > 0 ? 'station-row--line' : ''">
+            <text class="station-rank num">
+              {{ index + 1 }}
+            </text>
+            <view class="station-main">
+              <view class="station-top">
+                <text class="station-name">
+                  {{ s.name }}
+                </text>
+                <text class="station-cost num">
+                  ¥{{ s.costText }}
+                </text>
+              </view>
+              <view class="station-track">
+                <view class="station-fill" :class="isEv ? 'station-fill--ev' : 'station-fill--fuel'" :style="{ width: s.width + '%' }" />
+              </view>
+              <text class="station-sub">
+                {{ s.count }} 次{{ actionWord }} · 累计 {{ s.amountText }} {{ energyUnit }}
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <text class="stats-note">
+          平均能耗按已结算区间计算{{ isEv ? '（电耗已扣除充电损耗）' : '，未加满会并入下次加满区间' }}；每公里成本与月度支出按实付金额统计。
+        </text>
+      </view>
+    </view>
+
+    <AppTabBar active="stats" />
+  </view>
+</template>
+
+<style>
+.page {
+  width: 100%;
+  min-height: 100vh;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  background-color: #ffffff;
+}
+
+.content {
+  box-sizing: border-box;
+  padding: calc(24rpx + var(--status-bar-height, env(safe-area-inset-top, 0px))) 32rpx calc(210rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.num {
+  font-family: 'DIN Alternate', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif;
+}
+
+/* ---------- 顶部栏 ---------- */
+.topbar {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.topbar-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar-title {
+  font-size: 36rpx;
+  line-height: 46rpx;
+  font-weight: 800;
+  color: #17251f;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.topbar-sub {
+  margin-top: 4rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mode-pill {
+  flex-shrink: 0;
+  height: 64rpx;
+  padding: 0 20rpx;
+  margin-left: 16rpx;
+  border-radius: 32rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.mode-pill--fuel {
+  background-color: #fbe6db;
+  border: 2rpx solid rgba(232, 98, 58, 0.16);
+}
+
+.mode-pill--ev {
+  background-color: #ddf2ec;
+  border: 2rpx solid rgba(12, 155, 130, 0.16);
+}
+
+.mode-pill-text {
+  font-size: 23rpx;
+  line-height: 32rpx;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.mode-pill--fuel .mode-pill-text {
+  color: #b64a25;
+}
+
+.mode-pill--ev .mode-pill-text {
+  color: #087866;
+}
+
+.mode-pill-caret {
+  width: 10rpx;
+  height: 10rpx;
+  margin-left: 10rpx;
+  border-right: 3rpx solid #b64a25;
+  border-bottom: 3rpx solid #b64a25;
+  transform: rotate(45deg) translateY(-3rpx);
+}
+
+.mode-pill-caret--fuel {
+  border-color: #b64a25;
+}
+
+.mode-pill-caret--ev {
+  border-color: #087866;
+}
+
+.vehicle-pill {
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+}
+
+.vehicle-pill-dot {
+  width: 12rpx;
+  height: 12rpx;
+  margin-right: 10rpx;
+  border-radius: 6rpx;
+  flex-shrink: 0;
+}
+
+.vehicle-pill-dot--fuel {
+  background-color: #e8623a;
+}
+
+.vehicle-pill-dot--ev {
+  background-color: #0c9b82;
+}
+
+.vehicle-pill-text {
+  font-size: 22rpx;
+  line-height: 32rpx;
+  letter-spacing: 1rpx;
+}
+
+/* ---------- 空状态 ---------- */
+.empty-card {
+  margin-top: 40rpx;
+  padding: 64rpx 40rpx 56rpx;
+  border-radius: 44rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 18rpx 44rpx rgba(23, 37, 31, 0.06);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.empty-art {
+  position: relative;
+  width: 180rpx;
+  height: 180rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-ring {
+  position: absolute;
+  border-radius: 999rpx;
+  border: 2rpx solid #ece6da;
+}
+
+.empty-ring--outer {
+  width: 180rpx;
+  height: 180rpx;
+}
+
+.empty-ring--inner {
+  width: 132rpx;
+  height: 132rpx;
+  border-color: #f2ede4;
+}
+
+.empty-icon-wrap {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 30rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-icon-wrap--fuel {
+  background-color: #fbe3d6;
+}
+
+.empty-icon-wrap--ev {
+  background-color: #d9f0e9;
+}
+
+.empty-icon {
+  width: 46rpx;
+  height: 46rpx;
+}
+
+.empty-title {
+  margin-top: 28rpx;
+  font-size: 32rpx;
+  line-height: 42rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.empty-desc {
+  margin-top: 12rpx;
+  max-width: 520rpx;
+  font-size: 24rpx;
+  line-height: 38rpx;
+  color: #7a857d;
+  text-align: center;
+}
+
+.empty-primary {
+  margin-top: 34rpx;
+  height: 88rpx;
+  padding: 0 48rpx;
+  border-radius: 30rpx;
+  background-color: #17251f;
+  box-shadow: 0 12rpx 28rpx rgba(23, 37, 31, 0.18);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.empty-primary-text {
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 700;
+  color: #fffdf8;
+}
+
+/* ---------- 总览卡 ---------- */
+.overview-card {
+  margin-top: 30rpx;
+  padding: 32rpx 30rpx 28rpx;
+  border-radius: 42rpx;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.overview-card--fuel {
+  background-color: #e8623a;
+  box-shadow: 0 20rpx 44rpx rgba(232, 98, 58, 0.28);
+}
+
+.overview-card--ev {
+  background-color: #0c9b82;
+  box-shadow: 0 20rpx 44rpx rgba(12, 155, 130, 0.28);
+}
+
+.overview-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.overview-kicker {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 700;
+  letter-spacing: 2rpx;
+  color: rgba(255, 253, 248, 0.86);
+}
+
+.overview-range {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: rgba(255, 253, 248, 0.82);
+}
+
+.overview-main {
+  margin-top: 22rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.overview-main-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.overview-main-item--left {
+  flex: 1.15;
+}
+
+.ov-label {
+  font-size: 22rpx;
+  line-height: 30rpx;
+  color: rgba(255, 253, 248, 0.86);
+}
+
+.ov-big-row {
+  margin-top: 8rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+}
+
+.ov-big {
+  font-size: 70rpx;
+  line-height: 78rpx;
+  font-weight: 700;
+  letter-spacing: -1rpx;
+  color: #fff9ef;
+}
+
+.ov-unit {
+  margin-left: 10rpx;
+  font-size: 22rpx;
+  line-height: 30rpx;
+  font-weight: 600;
+  color: rgba(255, 253, 248, 0.9);
+}
+
+.ov-big-small {
+  font-size: 28rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #fff9ef;
+}
+
+.ov-big-mid {
+  margin-left: 4rpx;
+  font-size: 46rpx;
+  line-height: 56rpx;
+  font-weight: 700;
+  letter-spacing: -0.5rpx;
+  color: #fff9ef;
+}
+
+.ov-divider {
+  width: 2rpx;
+  margin: 6rpx 22rpx;
+  background-color: rgba(255, 253, 248, 0.24);
+}
+
+.ov-divider-h {
+  height: 2rpx;
+  margin: 26rpx 0 22rpx;
+  background-color: rgba(255, 253, 248, 0.24);
+}
+
+.overview-stats {
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.ov-stat {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ov-stat-label {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: rgba(255, 253, 248, 0.84);
+}
+
+.ov-stat-value {
+  margin-top: 6rpx;
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 700;
+  color: #fff9ef;
+  white-space: nowrap;
+}
+
+.ov-stat-divider {
+  width: 2rpx;
+  margin: 4rpx 14rpx;
+  background-color: rgba(255, 253, 248, 0.24);
+}
+
+.overview-pending {
+  margin-top: 20rpx;
+  padding: 12rpx 18rpx;
+  border-radius: 18rpx;
+  background-color: rgba(255, 255, 255, 0.16);
+  font-size: 20rpx;
+  line-height: 30rpx;
+  color: rgba(255, 253, 248, 0.94);
+}
+
+/* ---------- 区块标题与卡片 ---------- */
+.section-head {
+  margin-top: 40rpx;
+  padding: 0 6rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.section-title {
+  font-size: 29rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.section-hint {
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+}
+
+.card {
+  margin-top: 16rpx;
+  border-radius: 36rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 8rpx 24rpx rgba(23, 37, 31, 0.04);
+  box-sizing: border-box;
+}
+
+/* ---------- 柱状图 ---------- */
+.chart-card {
+  padding: 26rpx 20rpx 20rpx;
+}
+
+.chart-bars {
+  display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.chart-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.chart-value {
+  height: 28rpx;
+  font-size: 18rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #6f7b73;
+  white-space: nowrap;
+}
+
+.chart-track {
+  width: 36rpx;
+  height: 180rpx;
+  margin-top: 8rpx;
+  border-radius: 18rpx;
+  background-color: #f6f3ec;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  overflow: hidden;
+}
+
+.chart-bar {
+  width: 100%;
+  border-radius: 18rpx;
+}
+
+.chart-bar--fuel {
+  background-color: #e8623a;
+}
+
+.chart-bar--ev {
+  background-color: #0c9b82;
+}
+
+.chart-label {
+  margin-top: 10rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: #9b9487;
+}
+
+.chart-label--current {
+  color: #17251f;
+  font-weight: 700;
+}
+
+/* ---------- 月度明细 ---------- */
+.list-card {
+  padding: 4rpx 26rpx;
+}
+
+.month-row {
+  padding: 24rpx 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.month-row--line {
+  border-top: 2rpx solid #f2ede4;
+}
+
+.month-row-left {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.month-row-title {
+  font-size: 27rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.month-row-sub {
+  margin-top: 4rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.month-row-cost {
+  flex-shrink: 0;
+  margin-left: 16rpx;
+  font-size: 29rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+/* ---------- 充电方式分布 ---------- */
+.break-card {
+  padding: 24rpx 26rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.break-row {
+  padding: 10rpx 0;
+}
+
+.break-head {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.break-name {
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.break-value {
+  font-size: 23rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: #4d5c53;
+  white-space: nowrap;
+}
+
+.break-track {
+  height: 14rpx;
+  margin-top: 12rpx;
+  border-radius: 7rpx;
+  background-color: #f2ede4;
+  overflow: hidden;
+}
+
+.break-fill {
+  height: 14rpx;
+  border-radius: 7rpx;
+}
+
+.break-fill--ev {
+  background-color: #0c9b82;
+}
+
+.break-sub {
+  margin-top: 8rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: #8a9188;
+}
+
+/* ---------- 常用站点 ---------- */
+.station-card {
+  padding: 10rpx 26rpx 4rpx;
+}
+
+.station-row {
+  padding: 22rpx 0;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.station-row--line {
+  border-top: 2rpx solid #f2ede4;
+}
+
+.station-rank {
+  width: 44rpx;
+  height: 44rpx;
+  margin-right: 16rpx;
+  margin-top: 2rpx;
+  border-radius: 16rpx;
+  background-color: #f4efe6;
+  font-size: 22rpx;
+  line-height: 44rpx;
+  font-weight: 700;
+  color: #6f7b73;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.station-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.station-top {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.station-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #17251f;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.station-cost {
+  flex-shrink: 0;
+  margin-left: 14rpx;
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 700;
+  color: #17251f;
+  white-space: nowrap;
+}
+
+.station-track {
+  height: 10rpx;
+  margin-top: 12rpx;
+  border-radius: 5rpx;
+  background-color: #f2ede4;
+  overflow: hidden;
+}
+
+.station-fill {
+  height: 10rpx;
+  border-radius: 5rpx;
+}
+
+.station-fill--fuel {
+  background-color: #e8623a;
+}
+
+.station-fill--ev {
+  background-color: #0c9b82;
+}
+
+.station-sub {
+  margin-top: 8rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: #8a9188;
+}
+
+.stats-note {
+  margin-top: 28rpx;
+  padding: 0 8rpx;
+  font-size: 20rpx;
+  line-height: 32rpx;
+  color: #9b9487;
+  text-align: center;
+}
+</style>

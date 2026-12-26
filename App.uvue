@@ -1,0 +1,952 @@
+<script lang="ts">
+import { useAppStore } from '@/store/app.ts'
+
+export default {
+  onLaunch() {
+    // 同步恢复本机状态：入口页 onShow 时即可拿到当前车辆与本机车库
+    const store = useAppStore()
+    store.hydrate()
+  },
+}
+</script>
+
+<style>
+/* 全局样式保持克制：页面与组件各自声明样式，避免污染 uni 内置组件 */
+
+/* #ifdef WEB */
+/* 桌面浏览器预览时，用暖灰底衬托居中的手机画布 */
+body,
+uni-app {
+  background-color: #f1f1ef;
+}
+/* #endif */
+
+/* #ifdef MP-WEIXIN */
+/* 自定义导航栏：给右上角胶囊按钮留出位置，避免与车辆 / 本地模式胶囊重叠 */
+.topbar {
+  padding-right: 188rpx;
+  box-sizing: border-box;
+}
+/* #endif */
+
+/* ============================================================
+ * 深色主题（B 方案）
+ * 页面 #0E1512 · 卡片 #17201C · 输入/次级表面 #1D2823
+ * 边框 #2B3A33 · 主文字 #F4F1E8 · 次文字 #9AA69F
+ * 燃油陶土橙 #BE603C · 电耗松石绿 #2D9285
+ * ============================================================ */
+.page.page--dark.page--dark {
+  background-color: #0e1512;
+  color: #f4f1e8;
+}
+
+/* ---------- 通用：顶部栏 / 返回 / 底部固定栏 ---------- */
+.page.page--dark .topbar-title,
+.page.page--dark .brand-name,
+.page.page--dark .hero-title-line {
+  color: #f4f1e8;
+}
+
+.page.page--dark .topbar-sub,
+.page.page--dark .brand-en,
+.page.page--dark .hero-kicker-text,
+.page.page--dark .hero-sub-line,
+.page.page--dark .cta-sub-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .back-btn {
+  background-color: #17201c;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .chevron-left {
+  border-color: #f4f1e8;
+}
+
+.page.page--dark .cta-dock,
+.page.page--dark .save-dock {
+  background-color: #0e1512;
+}
+
+/* ---------- 入口页 ---------- */
+.page.page--dark .local-pill {
+  background-color: #17201c;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .local-pill-text {
+  color: #f4f1e8;
+}
+
+.page.page--dark .local-dot {
+  background-color: #2d9285;
+}
+
+.page.page--dark .kicker-line,
+.page.page--dark .hero-dot {
+  background-color: #9aa69f;
+}
+
+.page.page--dark .vehicle-card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .card-title,
+.page.page--dark .type-title,
+.page.page--dark .type-name {
+  color: #f4f1e8;
+}
+
+.page.page--dark .type-note,
+.page.page--dark .profile-note,
+.page.page--dark .type-sub,
+.page.page--dark .store-note-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .step-pill {
+  background-color: #1d2823;
+}
+
+.page.page--dark .step-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .plate-box--neutral {
+  background-color: #24322c;
+  box-shadow: 0 12rpx 26rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .plate-box--fuel {
+  background-color: #be603c;
+  box-shadow: 0 12rpx 26rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .plate-box--ev {
+  background-color: #2d9285;
+  box-shadow: 0 12rpx 26rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .hint-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .hint-text--error {
+  color: #ff9a86;
+}
+
+.page.page--dark .hint-text--fuel {
+  color: #e0a28c;
+}
+
+.page.page--dark .hint-text--ev {
+  color: #8fd0c7;
+}
+
+.page.page--dark .hint-dot--idle {
+  background-color: #6b7a72;
+}
+
+.page.page--dark .hint-dot--error {
+  background-color: #ff9a86;
+}
+
+.page.page--dark .hint-dot--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .hint-dot--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .card-divider {
+  background-color: #2b3a33;
+}
+
+.page.page--dark .type-option {
+  background-color: #1d2823;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .type-option--fuel-active {
+  background-color: #35251e;
+  border-color: #be603c;
+  box-shadow: none;
+}
+
+.page.page--dark .type-option--ev-active {
+  background-color: #1b3833;
+  border-color: #2d9285;
+  box-shadow: none;
+}
+
+.page.page--dark .type-icon--fuel {
+  background-color: #4a2f24;
+}
+
+.page.page--dark .type-icon--ev {
+  background-color: #1f4a42;
+}
+
+.page.page--dark .type-radio {
+  background-color: #17201c;
+  border-color: #465850;
+}
+
+.page.page--dark .type-radio--fuel {
+  background-color: #be603c;
+  border-color: #be603c;
+}
+
+.page.page--dark .type-radio--ev {
+  background-color: #2d9285;
+  border-color: #2d9285;
+}
+
+.page.page--dark .form-error {
+  background-color: #3a2320;
+}
+
+.page.page--dark .form-error-dot {
+  background-color: #ff9a86;
+}
+
+.page.page--dark .form-error-text {
+  color: #ff9a86;
+}
+
+.page.page--dark .store-note-dot {
+  background-color: #6b7a72;
+}
+
+.page.page--dark .cta-btn--ready {
+  background-color: #f4f1e8;
+  box-shadow: none;
+}
+
+.page.page--dark .cta-btn--ready .cta-text {
+  color: #17201c;
+}
+
+.page.page--dark .cta-btn--disabled {
+  background-color: #24322c;
+}
+
+.page.page--dark .cta-btn--disabled .cta-text {
+  color: #6f7d75;
+}
+
+.page.page--dark .cta-arrow--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .cta-arrow--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .cta-arrow--disabled {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.page.page--dark .cta-arrow--disabled .cta-arrow-text {
+  color: #6f7d75;
+}
+
+/* ---------- 首页 ---------- */
+.page.page--dark .mode-pill--fuel {
+  background-color: rgba(190, 96, 60, 0.16);
+  border-color: rgba(190, 96, 60, 0.4);
+}
+
+.page.page--dark .mode-pill--ev {
+  background-color: rgba(45, 146, 133, 0.16);
+  border-color: rgba(45, 146, 133, 0.4);
+}
+
+.page.page--dark .mode-pill--fuel .mode-pill-text {
+  color: #e0a28c;
+}
+
+.page.page--dark .mode-pill--ev .mode-pill-text {
+  color: #8fd0c7;
+}
+
+.page.page--dark .mode-pill-caret--fuel {
+  border-color: #e0a28c;
+}
+
+.page.page--dark .mode-pill-caret--ev {
+  border-color: #8fd0c7;
+}
+
+.page.page--dark .vehicle-pill-dot--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .vehicle-pill-dot--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .hero-card--fuel {
+  background-color: #be603c;
+  box-shadow: 0 20rpx 44rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .hero-card--ev {
+  background-color: #2d9285;
+  box-shadow: 0 20rpx 44rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .empty-card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .empty-ring--outer {
+  border-color: #33453c;
+}
+
+.page.page--dark .empty-ring--inner {
+  border-color: #24322c;
+}
+
+.page.page--dark .empty-icon-wrap--fuel,
+.page.page--dark .record-icon--fuel,
+.page.page--dark .sheet-item-icon--fuel {
+  background-color: #3c2e23;
+}
+
+.page.page--dark .empty-icon-wrap--ev,
+.page.page--dark .record-icon--ev,
+.page.page--dark .sheet-item-icon--ev {
+  background-color: #1c3933;
+}
+
+.page.page--dark .empty-title {
+  color: #f4f1e8;
+}
+
+.page.page--dark .empty-desc,
+.page.page--dark .month-total {
+  color: #9aa69f;
+}
+
+.page.page--dark .empty-primary {
+  background-color: #f4f1e8;
+  box-shadow: none;
+}
+
+.page.page--dark .empty-primary-text {
+  color: #17201c;
+}
+
+.page.page--dark .empty-secondary-text {
+  color: #b8c3bd;
+}
+
+.page.page--dark .list-title,
+.page.page--dark .record-title,
+.page.page--dark .record-cost,
+.page.page--dark .sheet-title,
+.page.page--dark .sheet-item-plate,
+.page.page--dark .sheet-add-plus,
+.page.page--dark .sheet-add-text {
+  color: #f4f1e8;
+}
+
+.page.page--dark .list-count-badge {
+  background-color: #26342d;
+}
+
+.page.page--dark .list-count-text {
+  color: #b8c3bd;
+}
+
+.page.page--dark .list-tip,
+.page.page--dark .month-count,
+.page.page--dark .record-meta,
+.page.page--dark .record-note,
+.page.page--dark .sheet-sub,
+.page.page--dark .sheet-item-summary {
+  color: #8f9c95;
+}
+
+.page.page--dark .sheet-item-plate-line {
+  color: #8f9c95;
+}
+
+.page.page--dark .month-title {
+  color: #cbd5cf;
+}
+
+.page.page--dark .record-card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .energy-chip--fuel {
+  background-color: #3c2e23;
+  color: #e0a28c;
+}
+
+.page.page--dark .energy-chip--ev {
+  background-color: #1c3933;
+  color: #8fd0c7;
+}
+
+.page.page--dark .consume-chip {
+  background-color: #26342d;
+  color: #c3cec7;
+}
+
+.page.page--dark .sheet-mask {
+  background-color: rgba(0, 0, 0, 0.64);
+}
+
+.page.page--dark .sheet-panel {
+  background-color: #17201c;
+  box-shadow: 0 -16rpx 50rpx rgba(0, 0, 0, 0.45);
+}
+
+.page.page--dark .sheet-close {
+  background-color: #1d2823;
+}
+
+.page.page--dark .sheet-close-text {
+  color: #cbd5cf;
+}
+
+.page.page--dark .sheet-item {
+  background-color: #1d2823;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .sheet-item--fuel-current {
+  background-color: #35251e;
+  border-color: #be603c;
+}
+
+.page.page--dark .sheet-item--ev-current {
+  background-color: #1b3833;
+  border-color: #2d9285;
+}
+
+.page.page--dark .sheet-item-type--fuel {
+  background-color: rgba(190, 96, 60, 0.2);
+}
+
+.page.page--dark .sheet-item-type--ev {
+  background-color: rgba(45, 146, 133, 0.2);
+}
+
+.page.page--dark .sheet-item-type-text--fuel {
+  color: #e0a28c;
+}
+
+.page.page--dark .sheet-item-type-text--ev {
+  color: #8fd0c7;
+}
+
+.page.page--dark .sheet-current {
+  background-color: #f4f1e8;
+}
+
+.page.page--dark .sheet-current-text {
+  color: #17201c;
+}
+
+.page.page--dark .sheet-switch {
+  background-color: #24322c;
+  border-color: #33453c;
+}
+
+.page.page--dark .sheet-switch-text {
+  color: #d5dfd9;
+}
+
+.page.page--dark .sheet-add {
+  background-color: #1d2823;
+  border-color: #3a4d43;
+}
+
+/* ---------- 记一笔 ---------- */
+.page.page--dark .intro-icon--fuel {
+  background-color: #3c2e23;
+}
+
+.page.page--dark .intro-icon--ev {
+  background-color: #1c3933;
+}
+
+.page.page--dark .intro-title,
+.page.page--dark .date-value,
+.page.page--dark .extra-title {
+  color: #f4f1e8;
+}
+
+.page.page--dark .intro-desc,
+.page.page--dark .date-label,
+.page.page--dark .extra-optional,
+.page.page--dark .form-hint,
+.page.page--dark .field-unit {
+  color: #8f9c95;
+}
+
+.page.page--dark .form-card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .date-chip {
+  background-color: #1d2823;
+}
+
+.page.page--dark .date-chip-text {
+  color: #cbd5cf;
+}
+
+.page.page--dark .chevron-right {
+  border-color: #9aa69f;
+}
+
+.page.page--dark .form-label {
+  color: #e7ece8;
+}
+
+.page.page--dark .field-box {
+  background-color: #1d2823;
+  border-color: #26342d;
+}
+
+.page.page--dark .field-box--focus {
+  background-color: #24322c;
+  border-color: #8fd0c7;
+}
+
+.page.page--dark .field-box--error {
+  background-color: #35211e;
+  border-color: #8a4a3e;
+}
+
+.page.page--dark .field-input,
+.page.page--dark .field-prefix {
+  color: #f4f1e8;
+}
+
+.page.page--dark .field-placeholder,
+.page.page--dark .field-placeholder--text {
+  color: #7f8d86;
+}
+
+.page.page--dark .field-error {
+  color: #ff9a86;
+}
+
+.page.page--dark .preview-card--fuel {
+  background-color: #be603c;
+  box-shadow: 0 18rpx 40rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .preview-card--ev {
+  background-color: #2d9285;
+  box-shadow: 0 18rpx 40rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .save-btn {
+  background-color: #f4f1e8;
+  box-shadow: none;
+}
+
+.page.page--dark .save-text {
+  color: #17201c;
+}
+
+.page.page--dark .save-check--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .save-check--ev {
+  background-color: #2d9285;
+}
+
+/* ---------- 我的 ---------- */
+.page.page--dark .profile-card {
+  background-color: #1d2924;
+  background-color: rgba(30, 43, 37, 0.72);
+  border-color: rgba(255, 255, 255, 0.14);
+  box-shadow: 0 18rpx 40rpx rgba(0, 0, 0, 0.35), inset 0 1rpx 0 rgba(255, 255, 255, 0.12);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+}
+
+.page.page--dark .profile-name {
+  color: #fff9ef;
+}
+
+.page.page--dark .profile-tag {
+  background-color: rgba(255, 253, 248, 0.12);
+  border-color: rgba(255, 253, 248, 0.1);
+}
+
+.page.page--dark .profile-tag-text {
+  color: rgba(255, 249, 239, 0.82);
+}
+
+.page.page--dark .profile-sub {
+  color: rgba(255, 249, 239, 0.6);
+}
+
+.page.page--dark .local-note {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.page.page--dark .local-note-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .local-note-dot {
+  background-color: #2d9285;
+}
+
+.page.page--dark .avatar {
+  background-color: #2d9285;
+}
+
+.page.page--dark .section-title,
+.page.page--dark .menu-label {
+  color: #f4f1e8;
+}
+
+.page.page--dark .section-action-text,
+.page.page--dark .theme-name {
+  color: #cbd5cf;
+}
+
+.page.page--dark .section-hint {
+  color: #8f9c95;
+}
+
+.page.page--dark .mode-card--fuel {
+  background-color: #35251e;
+  border-color: rgba(190, 96, 60, 0.38);
+  box-shadow: none;
+}
+
+.page.page--dark .mode-card--ev {
+  background-color: #1b3833;
+  border-color: rgba(45, 146, 133, 0.4);
+  box-shadow: none;
+}
+
+.page.page--dark .mode-icon--fuel {
+  background-color: #4a2f24;
+}
+
+.page.page--dark .mode-icon--ev {
+  background-color: #1f4a42;
+}
+
+.page.page--dark .mode-title {
+  color: #f4f1e8;
+}
+
+.page.page--dark .mode-desc {
+  color: #a8b5ae;
+}
+
+.page.page--dark .mode-count {
+  color: #d5dfd9;
+}
+
+.page.page--dark .mode-live--fuel {
+  background-color: rgba(190, 96, 60, 0.22);
+}
+
+.page.page--dark .mode-live--ev {
+  background-color: rgba(45, 146, 133, 0.22);
+}
+
+.page.page--dark .mode-live-dot--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .mode-live-dot--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .mode-live--fuel .mode-live-text {
+  color: #e0a28c;
+}
+
+.page.page--dark .mode-live--ev .mode-live-text {
+  color: #8fd0c7;
+}
+
+.page.page--dark .vehicle-switch {
+  background-color: #24322c;
+  border-color: #33453c;
+}
+
+.page.page--dark .vehicle-switch-text {
+  color: #d5dfd9;
+}
+
+.page.page--dark .vehicle-add {
+  background-color: #17201c;
+  border-color: #3a4d43;
+}
+
+.page.page--dark .vehicle-add-plus,
+.page.page--dark .vehicle-add-text {
+  color: #f4f1e8;
+}
+
+.page.page--dark .theme-option {
+  background-color: #17201c;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .theme-option--active {
+  background-color: #1d2823;
+  border-color: #8fd0c7;
+}
+
+.page.page--dark .theme-desc {
+  color: #8f9c95;
+}
+
+.page.page--dark .theme-check {
+  background-color: #17201c;
+  border-color: #465850;
+}
+
+.page.page--dark .theme-check--on {
+  background-color: #2d9285;
+  border-color: #2d9285;
+}
+
+.page.page--dark .menu-card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .menu-label--danger {
+  color: #ff9a86;
+}
+
+.page.page--dark .menu-value {
+  color: #9aa69f;
+}
+
+.page.page--dark .menu-divider {
+  background-color: #2b3a33;
+}
+
+.page.page--dark .foot-text {
+  color: #7f8d86;
+}
+
+/* ---------- 车辆删除操作（深色补充） ---------- */
+.page.page--dark .vehicle-link {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.page.page--dark .vehicle-link-text {
+  color: #cbd5cf;
+}
+
+.page.page--dark .vehicle-link--danger {
+  background-color: rgba(255, 154, 134, 0.08);
+  border-color: rgba(255, 154, 134, 0.28);
+}
+
+.page.page--dark .vehicle-link-text--danger {
+  color: #ff9a86;
+}
+
+.page.page--dark .vehicle-spec {
+  color: #8f9c95;
+}
+
+.page.page--dark .record-action {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.page.page--dark .record-action-text {
+  color: #cbd5cf;
+}
+
+.page.page--dark .record-action--danger {
+  background-color: rgba(255, 154, 134, 0.08);
+  border-color: rgba(255, 154, 134, 0.28);
+}
+
+.page.page--dark .record-action-text--danger {
+  color: #ff9a86;
+}
+
+/* ---------- 记一笔：分段选择（深色） ---------- */
+.page.page--dark .seg-chip {
+  background-color: #1d2823;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .seg-chip-text {
+  color: #9aa69f;
+}
+
+.page.page--dark .seg-chip--fuel-active {
+  background-color: #35251e;
+  border-color: #be603c;
+}
+
+.page.page--dark .seg-chip--fuel-active .seg-chip-text {
+  color: #e0a28c;
+}
+
+.page.page--dark .seg-chip--ev-active {
+  background-color: #1b3833;
+  border-color: #2d9285;
+}
+
+.page.page--dark .seg-chip--ev-active .seg-chip-text {
+  color: #8fd0c7;
+}
+
+/* ---------- 首页记录标签补充（深色） ---------- */
+.page.page--dark .pending-chip {
+  background-color: rgba(190, 96, 60, 0.18);
+  color: #e0a28c;
+}
+
+.page.page--dark .method-chip {
+  background-color: rgba(45, 146, 133, 0.16);
+  color: #8fd0c7;
+}
+
+.page.page--dark .unit-chip {
+  background-color: #1d2823;
+  color: #9aa69f;
+}
+
+/* ---------- 入口：车辆资料（深色） ---------- */
+.page.page--dark .profile-label {
+  color: #cbd5cf;
+}
+
+.page.page--dark .profile-field {
+  background-color: #1d2823;
+  border-color: #2b3a33;
+}
+
+.page.page--dark .profile-input {
+  color: #f4f1e8;
+}
+
+.page.page--dark .profile-unit {
+  color: #9aa69f;
+}
+
+.page.page--dark .entry-placeholder {
+  color: #7f8d86;
+}
+
+/* ---------- 统计页（深色） ---------- */
+.page.page--dark .overview-card--fuel {
+  background-color: #be603c;
+  box-shadow: 0 20rpx 44rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .overview-card--ev {
+  background-color: #2d9285;
+  box-shadow: 0 20rpx 44rpx rgba(0, 0, 0, 0.28);
+}
+
+.page.page--dark .card {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: none;
+}
+
+.page.page--dark .section-title {
+  color: #f4f1e8;
+}
+
+.page.page--dark .section-hint {
+  color: #8f9c95;
+}
+
+.page.page--dark .chart-track {
+  background-color: #1d2823;
+}
+
+.page.page--dark .chart-bar--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .chart-bar--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .chart-value {
+  color: #9aa69f;
+}
+
+.page.page--dark .chart-label {
+  color: #8f9c95;
+}
+
+.page.page--dark .chart-label--current {
+  color: #f4f1e8;
+}
+
+.page.page--dark .month-row--line,
+.page.page--dark .station-row--line {
+  border-top-color: #2b3a33;
+}
+
+.page.page--dark .month-row-title,
+.page.page--dark .month-row-cost,
+.page.page--dark .break-name,
+.page.page--dark .station-name,
+.page.page--dark .station-cost {
+  color: #f4f1e8;
+}
+
+.page.page--dark .month-row-sub,
+.page.page--dark .break-value,
+.page.page--dark .break-sub,
+.page.page--dark .station-sub,
+.page.page--dark .stats-note {
+  color: #8f9c95;
+}
+
+.page.page--dark .break-track,
+.page.page--dark .station-track {
+  background-color: #1d2823;
+}
+
+.page.page--dark .break-fill--ev,
+.page.page--dark .station-fill--ev {
+  background-color: #2d9285;
+}
+
+.page.page--dark .station-fill--fuel {
+  background-color: #be603c;
+}
+
+.page.page--dark .station-rank {
+  background-color: #1d2823;
+  color: #cbd5cf;
+}
+</style>

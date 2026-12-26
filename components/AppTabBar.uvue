@@ -1,0 +1,233 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import { useAppStore } from '@/store/app.ts'
+import { routes } from '@/utils/routes.ts'
+
+const props = defineProps({
+  active: { type: String, default: 'home' },
+})
+
+const store = useAppStore()
+
+const wrapClass = computed(() => store.theme === 'dark' ? 'tabbar-wrap tabbar-wrap--dark' : 'tabbar-wrap')
+const addClass = computed(() => store.mode === 'ev' ? 'tab-add tab-add--ev' : 'tab-add tab-add--fuel')
+const isHome = computed(() => props.active === 'home')
+const isStats = computed(() => props.active === 'stats')
+const isMine = computed(() => props.active === 'mine')
+
+function goHome() {
+  if (isHome.value)
+    return
+  uni.reLaunch({ url: routes.home })
+}
+
+function goStats() {
+  if (isStats.value)
+    return
+  uni.reLaunch({ url: routes.stats })
+}
+
+function goMine() {
+  if (isMine.value)
+    return
+  uni.reLaunch({ url: routes.mine })
+}
+
+function goAdd() {
+  if (store.mode == null) {
+    uni.reLaunch({ url: routes.entry })
+    return
+  }
+  uni.navigateTo({ url: routes.addRecord })
+}
+</script>
+
+<template>
+  <view :class="wrapClass">
+    <view class="tabbar">
+      <!-- 记录 -->
+      <view class="tab-item" @click="goHome">
+        <image
+          class="tab-icon"
+          :src="isHome ? '/static/icons/ledger-active.png' : '/static/icons/ledger.png'"
+          mode="aspectFit"
+        />
+        <text class="tab-label" :class="isHome ? 'tab-label--active' : ''">
+          记录
+        </text>
+      </view>
+
+      <!-- 统计 -->
+      <view class="tab-item" @click="goStats">
+        <image
+          class="tab-icon"
+          :src="isStats ? '/static/icons/stats-active.png' : '/static/icons/stats.png'"
+          mode="aspectFit"
+        />
+        <text class="tab-label" :class="isStats ? 'tab-label--active' : ''">
+          统计
+        </text>
+      </view>
+
+      <!-- 记一笔 -->
+      <view class="tab-center" @click="goAdd">
+        <view :class="addClass">
+          <image class="tab-add-icon" src="/static/icons/plus.png" mode="aspectFit" />
+        </view>
+        <text class="tab-center-label">
+          记一笔
+        </text>
+      </view>
+
+      <!-- 我的 -->
+      <view class="tab-item" @click="goMine">
+        <image
+          class="tab-icon"
+          :src="isMine ? '/static/icons/user-active.png' : '/static/icons/user.png'"
+          mode="aspectFit"
+        />
+        <text class="tab-label" :class="isMine ? 'tab-label--active' : ''">
+          我的
+        </text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<style>
+.tabbar-wrap {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  padding: 0 28rpx calc(22rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  overflow: visible;
+}
+
+.tabbar {
+  position: relative;
+  height: 116rpx;
+  padding: 0 8rpx;
+  border-radius: 42rpx;
+  background-color: #ffffff;
+  border: 2rpx solid rgba(23, 37, 31, 0.06);
+  box-shadow: 0 12rpx 40rpx rgba(23, 37, 31, 0.14);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+  overflow: visible;
+}
+
+.tab-item {
+  flex: 1;
+  min-width: 0;
+  height: 116rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.tab-icon {
+  width: 46rpx;
+  height: 46rpx;
+}
+
+.tab-label {
+  margin-top: 4rpx;
+  font-size: 21rpx;
+  line-height: 28rpx;
+  font-weight: 500;
+  color: #a9aa9f;
+  text-align: center;
+}
+
+.tab-label--active {
+  color: #17251f;
+  font-weight: 700;
+}
+
+.tab-center {
+  flex: 1;
+  min-width: 0;
+  height: 116rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  overflow: visible;
+}
+
+.tab-add {
+  width: 72rpx;
+  height: 72rpx;
+  border-radius: 36rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.tab-add--fuel {
+  background-color: #e8623a;
+  box-shadow: 0 14rpx 28rpx rgba(232, 98, 58, 0.36);
+}
+
+.tab-add--ev {
+  background-color: #0c9b82;
+  box-shadow: 0 14rpx 28rpx rgba(12, 155, 130, 0.36);
+}
+
+.tab-add-icon {
+  width: 36rpx;
+  height: 36rpx;
+}
+
+.tab-center-label {
+  margin-top: 5rpx;
+  font-size: 21rpx;
+  line-height: 28rpx;
+  font-weight: 500;
+  color: #7a857d;
+  text-align: center;
+}
+
+/* ---------- 深色主题（B 方案） ---------- */
+.tabbar-wrap--dark .tabbar {
+  background-color: #17201c;
+  border-color: #2b3a33;
+  box-shadow: 0 10rpx 30rpx rgba(0, 0, 0, 0.45);
+}
+
+.tabbar-wrap--dark .tab-label {
+  color: #8d9a93;
+}
+
+.tabbar-wrap--dark .tab-label--active {
+  color: #f4f1e8;
+}
+
+.tabbar-wrap--dark .tab-add--fuel {
+  background-color: #be603c;
+  box-shadow: 0 14rpx 28rpx rgba(0, 0, 0, 0.35);
+}
+
+.tabbar-wrap--dark .tab-add--ev {
+  background-color: #2d9285;
+  box-shadow: 0 14rpx 28rpx rgba(0, 0, 0, 0.35);
+}
+
+.tabbar-wrap--dark .tab-center-label {
+  color: #9aa69f;
+}
+</style>

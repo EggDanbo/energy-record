@@ -1,0 +1,1517 @@
+<script setup lang="ts">
+import { computed, reactive, ref } from 'vue'
+import { useAppStore } from '@/store/app.ts'
+import type { AddRecordInput, ChargeType, EnergyRecord } from '@/types/index.ts'
+import { formatDateLong, todayISO, weekdayCN } from '@/utils/date.ts'
+import {
+  analyzeEnergy,
+  chargeTypeLabel,
+  compareRecordOrder,
+  inferChargeType,
+  recordIsFull,
+} from '@/utils/energy.ts'
+import {
+  formatAmount,
+  formatConsumption,
+  formatCostPerKm,
+  formatInt,
+  formatMoney,
+} from '@/utils/format.ts'
+import { routes } from '@/utils/routes.ts'
+import { vehicleDisplayName } from '@/utils/vehicle.ts'
+
+const store = useAppStore()
+let redirecting = false
+
+const isReady = ref(false)
+const attempted = ref(false)
+const editingId = ref('')
+const saving = ref(false)
+const focusField = ref('')
+/** 用户是否手动选过充电方式（手动选过之后不再按充电站自动推断） */
+const chargeTypeTouched = ref(false)
+const maxDate = todayISO()
+
+const form = reactive({
+  odometer: '',
+  amount: '',
+  cost: '',
+  date: todayISO(),
+  station: '',
+  note: '',
+  /** 燃油：是否加满（电耗记录固定按满充口径） */
+  full: true,
+  /** 电耗：充电方式 */
+  chargeType: 'fast' as ChargeType,
+  /** 电耗：充电损耗百分比（选填 0-30，空字符串表示 0） */
+  lossPercent: '',
+})
+
+function redirectToEntry() {
+  if (redirecting)
+    return
+  redirecting = true
+  uni.reLaunch({ url: routes.entry })
+}
+
+onLoad((options: any) => {
+  if (store.mode == null) {
+    redirectToEntry()
+    return
+  }
+  const id = options != null && options.id != null ? String(options.id) : ''
+  if (id !== '') {
+    let target: EnergyRecord | null = null
+    const list = store.vehicleRecords
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === id) {
+        target = list[i]
+        break
+      }
+    }
+    if (target == null) {
+      uni.showToast({ title: '记录不存在或已删除', icon: 'none' })
+      setTimeout(() => { uni.reLaunch({ url: routes.home }) }, 420)
+      return
+    }
+    editingId.value = target.id
+    form.odometer = String(target.odometer)
+    form.amount = String(target.amount)
+    form.cost = String(target.cost)
+    form.date = target.date
+    form.station = target.station
+    form.note = target.note
+    form.full = recordIsFull(target)
+    form.chargeType = target.chargeType != null ? target.chargeType : inferChargeType(target.station)
+    chargeTypeTouched.value = true
+    form.lossPercent = target.lossPercent != null && target.lossPercent > 0 ? String(target.lossPercent) : ''
+  }
+  isReady.value = true
+})
+
+onPageShow(() => {
+  if (store.mode == null)
+    redirectToEntry()
+})
+
+const isEv = computed(() => store.mode === 'ev')
+const currentPlate = computed(() => {
+  const vehicle = store.currentVehicle
+  return vehicle == null ? '' : vehicleDisplayName(vehicle)
+})
+const actionWord = computed(() => isEv.value ? '充电' : '加油')
+const energyUnit = computed(() => isEv.value ? 'kWh' : 'L')
+const consumeUnit = computed(() => isEv.value ? 'kWh/100km' : 'L/100km')
+const amountLabel = computed(() => isEv.value ? '本次充电量' : '本次加油量')
+const stationLabel = computed(() => isEv.value ? '充电站' : '加油站')
+const stationPlaceholder = computed(() => isEv.value ? '例如：家充 · 谷电 / 特来电 · 万象城' : '例如：中石化 · 滨江站')
+
+/** 正在编辑的记录（新增时为空） */
+const editingRecord = computed<EnergyRecord | null>(() => {
+  if (editingId.value === '')
+    return null
+  const list = store.vehicleRecords
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].id === editingId.value)
+      return list[i]
+  }
+  return null
+})
+const isEditing = computed(() => editingRecord.value != null)
+
+/** 其他记录按时间正序（日期升序，同一天按 createdAt 升序）；编辑时排除自己 */
+const otherRecordsAsc = computed<EnergyRecord[]>(() => {
+  const list = store.vehicleRecords
+  const result: EnergyRecord[] = []
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].id !== editingId.value)
+      result.push(list[i])
+  }
+  return result
+})
+
+/** 编辑记录的排序位置：新增记录视为 createdAt 最大（排在当天最后） */
+const positionCreatedAt = computed(() => {
+  const current = editingRecord.value
+  return current == null ? Number.MAX_SAFE_INTEGER : current.createdAt
+})
+
+function isBeforePosition(item: EnergyRecord, date: string, createdAt: number): boolean {
+  if (item.date < date)
+    return true
+  return item.date === date && item.createdAt <= createdAt
+}
+
+function isAfterPosition(item: EnergyRecord, date: string, createdAt: number): boolean {
+  if (item.date > date)
+    return true
+  return item.date === date && item.createdAt > createdAt
+}
+
+/** 所选日期当天或之前最近的一条记录，作为里程基准（支持补记；编辑时排除自己） */
+const baseline = computed<EnergyRecord | null>(() => {
+  const list = otherRecordsAsc.value
+  const date = form.date
+  const createdAt = positionCreatedAt.value
+  let prev: EnergyRecord | null = null
+  for (let i = 0; i < list.length; i++) {
+    if (isBeforePosition(list[i], date, createdAt))
+      prev = list[i]
+  }
+  return prev
+})
+
+/** 所选日期之后（含当天更晚）的最近一条记录，作为里程上限校验 */
+const nextRecord = computed<EnergyRecord | null>(() => {
+  const list = otherRecordsAsc.value
+  const date = form.date
+  const createdAt = positionCreatedAt.value
+  for (let i = 0; i < list.length; i++) {
+    if (isAfterPosition(list[i], date, createdAt))
+      return list[i]
+  }
+  return null
+})
+
+const odoNumber = computed(() => {
+  const value = parseFloat(form.odometer)
+  return isNaN(value) ? null : value
+})
+
+const amountNumber = computed(() => {
+  const value = parseFloat(form.amount)
+  return isNaN(value) ? null : value
+})
+
+const costNumber = computed(() => {
+  const value = parseFloat(form.cost)
+  return isNaN(value) ? null : value
+})
+
+const deltaKm = computed(() => {
+  if (baseline.value == null || odoNumber.value == null)
+    return null
+  const delta = odoNumber.value - baseline.value.odometer
+  return delta > 0 ? delta : null
+})
+
+const lossNumber = computed<number>(() => {
+  if (form.lossPercent === '')
+    return 0
+  const value = parseFloat(form.lossPercent)
+  return isNaN(value) ? -1 : value
+})
+
+const lossValid = computed(() => form.lossPercent === '' || (lossNumber.value >= 0 && lossNumber.value <= 30))
+const lossError = computed(() => {
+  if (form.lossPercent === '' || lossValid.value)
+    return ''
+  return '充电损耗需在 0–30% 之间'
+})
+
+/** 电耗：扣除损耗后实际充入电池的电量 */
+const effectiveAmount = computed<number | null>(() => {
+  if (amountNumber.value == null || amountNumber.value <= 0)
+    return null
+  const loss = isEv.value && lossValid.value && lossNumber.value > 0 ? lossNumber.value : 0
+  return amountNumber.value * (1 - loss / 100)
+})
+
+/** 构造一条用于预估的临时记录（与保存后的口径完全一致） */
+function buildPreviewRecord(): EnergyRecord | null {
+  if (odoNumber.value == null || amountNumber.value == null || costNumber.value == null)
+    return null
+  if (odoNumber.value < 0 || amountNumber.value <= 0 || costNumber.value < 0)
+    return null
+  const current = editingRecord.value
+  return {
+    id: current == null ? '__preview__' : current.id,
+    vehicleId: store.currentVehicleId,
+    mode: isEv.value ? 'ev' : 'fuel',
+    date: form.date,
+    odometer: odoNumber.value,
+    amount: amountNumber.value,
+    cost: costNumber.value,
+    station: form.station.trim(),
+    note: form.note.trim(),
+    full: isEv.value ? true : form.full,
+    chargeType: isEv.value ? form.chargeType : null,
+    lossPercent: isEv.value && lossValid.value && lossNumber.value > 0 ? lossNumber.value : 0,
+    createdAt: positionCreatedAt.value,
+  }
+}
+
+/** 把临时记录插入按时间正序的其他记录中，用同一套能耗算法取本条指标 */
+const previewMetric = computed(() => {
+  const previewRecord = buildPreviewRecord()
+  if (previewRecord == null)
+    return null
+  const list = otherRecordsAsc.value.slice()
+  let insertAt = list.length
+  for (let i = 0; i < list.length; i++) {
+    if (compareRecordOrder(previewRecord.date, previewRecord.createdAt, list[i].date, list[i].createdAt) < 0) {
+      insertAt = i
+      break
+    }
+  }
+  list.splice(insertAt, 0, previewRecord)
+  const result = analyzeEnergy(list, isEv.value ? 'ev' : 'fuel')
+  return result.metrics[insertAt]
+})
+
+const previewConsumption = computed<number | null>(() => {
+  const metric = previewMetric.value
+  if (metric == null || !metric.hasConsumption)
+    return null
+  return metric.consumption
+})
+
+/** 燃油加满且已构成区间时：里程与每公里成本都按「上次加满到本次」整段计算 */
+const useSegmentDistance = computed(() => {
+  return !isEv.value && form.full && previewMetric.value != null && previewMetric.value.hasConsumption
+})
+
+const previewDistanceKm = computed<number | null>(() => {
+  if (useSegmentDistance.value && previewMetric.value != null)
+    return previewMetric.value.segmentKm
+  return deltaKm.value
+})
+
+const previewDistanceLabel = computed(() => {
+  if (useSegmentDistance.value && previewMetric.value != null && previewMetric.value.partialCount > 0)
+    return '区间行驶'
+  return '本次行驶'
+})
+
+const previewPerKm = computed<number | null>(() => {
+  if (useSegmentDistance.value && previewMetric.value != null && previewMetric.value.segmentKm > 0)
+    return previewMetric.value.segmentCost / previewMetric.value.segmentKm
+  if (deltaKm.value == null || costNumber.value == null || costNumber.value < 0)
+    return null
+  return costNumber.value / deltaKm.value
+})
+
+const unitPrice = computed(() => {
+  if (amountNumber.value == null || amountNumber.value <= 0 || costNumber.value == null || costNumber.value < 0)
+    return null
+  return costNumber.value / amountNumber.value
+})
+
+const baselineText = computed(() => {
+  if (baseline.value == null)
+    return '首次记录 · 填仪表盘表显里程'
+  return `上次 ${formatInt(baseline.value.odometer)} km`
+})
+
+const costHint = computed(() => {
+  if (unitPrice.value == null)
+    return '优惠后实付'
+  return `折合 ¥${formatMoney(unitPrice.value)}/${energyUnit.value}`
+})
+
+const previewConsumptionText = computed(() => {
+  if (previewConsumption.value == null)
+    return '--'
+  return formatConsumption(previewConsumption.value)
+})
+
+const previewDistanceText = computed(() => {
+  if (previewDistanceKm.value == null)
+    return '--'
+  return `${formatInt(previewDistanceKm.value)} km`
+})
+
+const previewPerKmText = computed(() => {
+  if (previewPerKm.value == null)
+    return '--'
+  return `¥${formatCostPerKm(previewPerKm.value)}`
+})
+
+const previewUnitPriceText = computed(() => {
+  if (unitPrice.value == null)
+    return '--'
+  return `¥${formatMoney(unitPrice.value)}`
+})
+
+const previewHint = computed(() => {
+  const tooSmall = odoNumber.value != null && baseline.value != null && odoNumber.value <= baseline.value.odometer
+  const tooLarge = nextRecord.value != null && odoNumber.value != null && odoNumber.value >= nextRecord.value.odometer
+
+  if (!isEv.value) {
+    if (!form.full) {
+      if (tooSmall)
+        return `当前里程需大于上次记录的 ${formatInt(baseline.value == null ? 0 : baseline.value.odometer)} km`
+      if (tooLarge)
+        return `当前里程需小于下次记录的 ${formatInt(nextRecord.value == null ? 0 : nextRecord.value.odometer)} km`
+      return '未加满：本次不计入单次油耗，会和之后的加注合并，等下次加满后一起算区间油耗。'
+    }
+    if (baseline.value == null)
+      return '首次加满记录：作为后续油耗基准，下一次加满后开始计算区间油耗。'
+    if (tooSmall)
+      return `当前里程需大于上次记录的 ${formatInt(baseline.value.odometer)} km`
+    if (tooLarge)
+      return `当前里程需小于下次记录的 ${formatInt(nextRecord.value == null ? 0 : nextRecord.value.odometer)} km`
+    const metric = previewMetric.value
+    if (metric == null || !metric.hasConsumption) {
+      if (amountNumber.value == null || amountNumber.value <= 0)
+        return '填入当前里程与本次加油量，自动估算区间油耗。'
+      return '首次加满记录：作为后续油耗基准，下一次加满后开始计算区间油耗。'
+    }
+    if (metric.partialCount > 0)
+      return `含期间 ${metric.partialCount} 笔未加满，按累计加注 ${formatAmount(metric.segmentEnergy)} L / ${formatInt(metric.segmentKm)} km 计算区间油耗。`
+    return `按本次行驶 ${formatInt(metric.segmentKm)} km 估算，保存后计入账本。`
+  }
+
+  if (baseline.value == null)
+    return '这是第一笔记录；从第二笔开始，将自动算出百公里电耗。'
+  if (tooSmall)
+    return `当前里程需大于上次记录的 ${formatInt(baseline.value == null ? 0 : baseline.value.odometer)} km`
+  if (tooLarge)
+    return `当前里程需小于下次记录的 ${formatInt(nextRecord.value == null ? 0 : nextRecord.value.odometer)} km`
+  if (previewConsumption.value == null)
+    return '填入当前里程与本次充电量，自动估算本次电耗。'
+  if (lossValid.value && lossNumber.value > 0) {
+    const battery = effectiveAmount.value == null ? 0 : effectiveAmount.value
+    return `已扣除 ${Math.round(lossNumber.value * 10) / 10}% 充电损耗，按充入电池 ${formatAmount(battery)} kWh / ${formatInt(deltaKm.value == null ? 0 : deltaKm.value)} km 估算。`
+  }
+  return `按本次行驶 ${formatInt(deltaKm.value == null ? 0 : deltaKm.value)} km 估算，保存后计入账本。`
+})
+
+const introDesc = computed(() => {
+  if (isEditing.value)
+    return '修改后会重新计算能耗与本月统计'
+  if (baseline.value == null)
+    return `这是第一笔${isEv.value ? '充电' : '加油'}记录，下次${isEv.value ? '充电' : '加油'}后即可算出百公里${isEv.value ? '电耗' : '油耗'}`
+  return `上次记录 ${formatDateShortText(baseline.value.date)} · ${formatInt(baseline.value.odometer)} km`
+})
+
+function formatDateShortText(iso: string): string {
+  const parts = iso.split('-')
+  if (parts.length !== 3)
+    return iso
+  return `${Number(parts[1])}月${Number(parts[2])}日`
+}
+
+function odoErrorText(): string {
+  if (form.odometer === '')
+    return attempted.value ? '请输入当前总里程' : ''
+  if (odoNumber.value == null)
+    return '请输入有效的里程数'
+  if (baseline.value != null && odoNumber.value <= baseline.value.odometer)
+    return `需大于上次记录的 ${formatInt(baseline.value.odometer)} km`
+  if (nextRecord.value != null && odoNumber.value >= nextRecord.value.odometer)
+    return `需小于下次记录的 ${formatInt(nextRecord.value.odometer)} km`
+  return ''
+}
+
+function amountErrorText(): string {
+  if (form.amount === '')
+    return attempted.value ? (isEv.value ? '请输入本次充电量' : '请输入本次加油量') : ''
+  if (amountNumber.value == null || amountNumber.value <= 0)
+    return isEv.value ? '充电量需大于 0' : '加油量需大于 0'
+  return ''
+}
+
+function costErrorText(): string {
+  if (form.cost === '')
+    return attempted.value ? '请输入实付金额' : ''
+  if (costNumber.value == null || costNumber.value < 0)
+    return '请输入有效的金额'
+  return ''
+}
+
+const odoError = computed(() => odoErrorText())
+const amountError = computed(() => amountErrorText())
+const costError = computed(() => costErrorText())
+
+function fieldClass(field: string, hasError: boolean): string {
+  if (focusField.value === field)
+    return 'field-box field-box--focus'
+  if (hasError)
+    return 'field-box field-box--error'
+  return 'field-box'
+}
+
+function onFocus(field: string) {
+  focusField.value = field
+}
+
+function onBlur() {
+  focusField.value = ''
+}
+
+function eventValue(e: any): string {
+  return e != null && e.detail != null && e.detail.value != null ? String(e.detail.value) : ''
+}
+
+/** 只保留数字和一个小数点，并限制整数位、小数位 */
+function sanitizeDecimal(raw: string, maxDecimals: number, maxIntDigits: number): string {
+  let text = raw.replace(/[^\d.]/g, '')
+  const dotIndex = text.indexOf('.')
+  let intPart = dotIndex >= 0 ? text.slice(0, dotIndex) : text
+  let decPart = dotIndex >= 0 ? text.slice(dotIndex + 1).replace(/\./g, '') : ''
+  if (intPart.length > maxIntDigits)
+    intPart = intPart.slice(0, maxIntDigits)
+  if (maxDecimals <= 0)
+    return intPart
+  if (decPart.length > maxDecimals)
+    decPart = decPart.slice(0, maxDecimals)
+  return dotIndex >= 0 ? `${intPart}.${decPart}` : intPart
+}
+
+function onOdoInput(e: any) {
+  form.odometer = sanitizeDecimal(eventValue(e), 0, 6)
+}
+
+function onAmountInput(e: any) {
+  form.amount = sanitizeDecimal(eventValue(e), 2, 4)
+}
+
+function onCostInput(e: any) {
+  form.cost = sanitizeDecimal(eventValue(e), 2, 6)
+}
+
+function onStationInput(e: any) {
+  form.station = eventValue(e).slice(0, 20)
+  if (isEv.value && !chargeTypeTouched.value)
+    form.chargeType = inferChargeType(form.station)
+}
+
+function onNoteInput(e: any) {
+  form.note = eventValue(e).slice(0, 40)
+}
+
+function onDateChange(e: any) {
+  const value = eventValue(e)
+  if (value !== '')
+    form.date = value.slice(0, 10)
+}
+
+function chooseFull(value: boolean) {
+  form.full = value
+}
+
+function chooseChargeType(type: ChargeType) {
+  form.chargeType = type
+  chargeTypeTouched.value = true
+}
+
+function onLossInput(e: any) {
+  form.lossPercent = sanitizeDecimal(eventValue(e), 1, 2)
+}
+
+function validate(): string {
+  if (form.date === '')
+    return '请选择日期'
+  if (form.odometer === '' || odoNumber.value == null)
+    return '请输入当前总里程'
+  if (baseline.value != null && odoNumber.value <= baseline.value.odometer)
+    return `当前总里程需大于上次的 ${formatInt(baseline.value.odometer)} km`
+  if (nextRecord.value != null && odoNumber.value >= nextRecord.value.odometer)
+    return `当前总里程需小于下次的 ${formatInt(nextRecord.value.odometer)} km`
+  if (form.amount === '' || amountNumber.value == null || amountNumber.value <= 0)
+    return isEv.value ? '请输入本次充电量' : '请输入本次加油量'
+  if (form.cost === '' || costNumber.value == null || costNumber.value < 0)
+    return '请输入实付金额'
+  if (isEv.value && !lossValid.value)
+    return '充电损耗需在 0–30% 之间'
+  return ''
+}
+
+function submit() {
+  if (saving.value)
+    return
+  attempted.value = true
+  const message = validate()
+  if (message !== '') {
+    uni.showToast({ title: message, icon: 'none' })
+    return
+  }
+  if (odoNumber.value == null || amountNumber.value == null || costNumber.value == null)
+    return
+
+  saving.value = true
+  const editing = isEditing.value
+  const input: AddRecordInput = {
+    date: form.date,
+    odometer: odoNumber.value,
+    amount: amountNumber.value,
+    cost: costNumber.value,
+    station: form.station.trim(),
+    note: form.note.trim(),
+    full: isEv.value ? true : form.full,
+    chargeType: isEv.value ? form.chargeType : null,
+    lossPercent: isEv.value && lossValid.value && lossNumber.value > 0 ? lossNumber.value : 0,
+  }
+  const record = editing ? store.updateRecord(editingId.value, input) : store.addRecord(input)
+  if (record == null) {
+    saving.value = false
+    uni.showToast({ title: editing ? '记录不存在或已删除' : '保存失败，请重试', icon: 'none' })
+    return
+  }
+
+  const saved = store.persistError === ''
+  if (editing) {
+    if (saved)
+      uni.showToast({ title: '修改已保存', icon: 'success', duration: 900 })
+    else
+      uni.showToast({ title: '已修改，但本机保存失败', icon: 'none', duration: 1600 })
+  }
+  else if (saved) {
+    uni.showToast({ title: '已记一笔', icon: 'success', duration: 900 })
+  }
+  else {
+    uni.showToast({ title: '已记一笔，但本机保存失败', icon: 'none', duration: 1600 })
+  }
+  setTimeout(() => {
+    const pages = getCurrentPages()
+    if (pages.length > 1)
+      uni.navigateBack()
+    else
+      uni.reLaunch({ url: routes.home })
+  }, 480)
+}
+
+function goBack() {
+  const pages = getCurrentPages()
+  if (pages.length > 1) {
+    uni.navigateBack()
+    return
+  }
+  uni.reLaunch({ url: store.currentVehicle != null ? routes.home : routes.entry })
+}
+</script>
+
+<template>
+  <view v-if="isReady" :class="store.theme === 'dark' ? 'page page--dark' : 'page'">
+    <view class="content">
+      <!-- 顶部栏 -->
+      <view class="topbar">
+        <view class="back-btn" @click="goBack">
+          <view class="chevron-left" />
+        </view>
+        <text class="topbar-title">
+          {{ isEditing ? (isEv ? '编辑电耗记录' : '编辑油耗记录') : (isEv ? '记一笔电耗' : '记一笔油耗') }}
+        </text>
+        <view class="topbar-holder" />
+      </view>
+
+      <!-- 当前模式提示 -->
+      <view class="intro">
+        <view class="intro-icon" :class="isEv ? 'intro-icon--ev' : 'intro-icon--fuel'">
+          <image class="intro-icon-img" :src="isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+        </view>
+        <view class="intro-text">
+          <text class="intro-title">
+            {{ currentPlate }} · {{ isEditing ? '编辑记录' : (isEv ? '充电记录' : '加油记录') }}
+          </text>
+          <text class="intro-desc">
+            {{ introDesc }}
+          </text>
+        </view>
+      </view>
+
+      <!-- 核心数据 -->
+      <view class="form-card">
+        <view class="date-row">
+          <view class="date-left">
+            <text class="date-label">
+              日期
+            </text>
+            <text class="date-value">
+              {{ formatDateLong(form.date) }} {{ weekdayCN(form.date) }}
+            </text>
+          </view>
+          <picker mode="date" :value="form.date" :end="maxDate" @change="onDateChange">
+            <view class="date-chip">
+              <text class="date-chip-text">
+                修改
+              </text>
+              <view class="chevron-right" />
+            </view>
+          </picker>
+        </view>
+
+        <view class="card-divider" />
+
+        <!-- 当前总里程 -->
+        <view class="form-item">
+          <view class="form-label-row">
+            <text class="form-label">
+              当前总里程
+            </text>
+            <text class="form-hint">
+              {{ baselineText }}
+            </text>
+          </view>
+          <view :class="fieldClass('odometer', odoError !== '')">
+            <input
+              class="field-input num"
+              type="number"
+              :value="form.odometer"
+              maxlength="6"
+              placeholder="仪表盘表显里程"
+              placeholder-class="field-placeholder"
+              @input="onOdoInput"
+              @focus="onFocus('odometer')"
+              @blur="onBlur"
+            />
+            <text class="field-unit">
+              km
+            </text>
+          </view>
+          <text v-if="odoError !== ''" class="field-error">
+            {{ odoError }}
+          </text>
+        </view>
+
+        <!-- 加注量 -->
+        <view class="form-item">
+          <view class="form-label-row">
+            <text class="form-label">
+              {{ amountLabel }}
+            </text>
+            <text class="form-hint">
+              {{ isEv ? '充电订单电量' : '加油机显示升数' }}
+            </text>
+          </view>
+          <view :class="fieldClass('amount', amountError !== '')">
+            <input
+              class="field-input num"
+              type="digit"
+              :value="form.amount"
+              maxlength="7"
+              :placeholder="isEv ? '例如 42.5' : '例如 38.6'"
+              placeholder-class="field-placeholder"
+              @input="onAmountInput"
+              @focus="onFocus('amount')"
+              @blur="onBlur"
+            />
+            <text class="field-unit">
+              {{ energyUnit }}
+            </text>
+          </view>
+          <text v-if="amountError !== ''" class="field-error">
+            {{ amountError }}
+          </text>
+        </view>
+
+        <!-- 燃油：是否加满 / 电耗：充电方式 -->
+        <view v-if="!isEv" class="form-item">
+          <view class="form-label-row">
+            <text class="form-label">
+              是否加满
+            </text>
+            <text class="form-hint">
+              未加满会并入下一次加满区间
+            </text>
+          </view>
+          <view class="seg-row">
+            <view class="seg-chip" :class="form.full ? 'seg-chip--fuel-active' : ''" @click="chooseFull(true)">
+              <text class="seg-chip-text">
+                加满
+              </text>
+            </view>
+            <view class="seg-chip" :class="!form.full ? 'seg-chip--fuel-active' : ''" @click="chooseFull(false)">
+              <text class="seg-chip-text">
+                未加满
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <view v-else class="form-item">
+          <view class="form-label-row">
+            <text class="form-label">
+              充电方式
+            </text>
+            <text class="form-hint">
+              区分家充 / 快充 / 超充
+            </text>
+          </view>
+          <view class="seg-row">
+            <view class="seg-chip" :class="form.chargeType === 'home' ? 'seg-chip--ev-active' : ''" @click="chooseChargeType('home')">
+              <text class="seg-chip-text">
+                家充
+              </text>
+            </view>
+            <view class="seg-chip" :class="form.chargeType === 'fast' ? 'seg-chip--ev-active' : ''" @click="chooseChargeType('fast')">
+              <text class="seg-chip-text">
+                快充
+              </text>
+            </view>
+            <view class="seg-chip" :class="form.chargeType === 'super' ? 'seg-chip--ev-active' : ''" @click="chooseChargeType('super')">
+              <text class="seg-chip-text">
+                超充
+              </text>
+            </view>
+          </view>
+        </view>
+
+        <!-- 实付金额 -->
+        <view class="form-item">
+          <view class="form-label-row">
+            <text class="form-label">
+              实付金额
+            </text>
+            <text class="form-hint">
+              {{ costHint }}
+            </text>
+          </view>
+          <view :class="fieldClass('cost', costError !== '')">
+            <text class="field-prefix">
+              ¥
+            </text>
+            <input
+              class="field-input num"
+              type="digit"
+              :value="form.cost"
+              maxlength="8"
+              placeholder="例如 328.00"
+              placeholder-class="field-placeholder"
+              @input="onCostInput"
+              @focus="onFocus('cost')"
+              @blur="onBlur"
+            />
+          </view>
+          <text v-if="costError !== ''" class="field-error">
+            {{ costError }}
+          </text>
+        </view>
+      </view>
+
+      <!-- 实时预估 -->
+      <view class="preview-card" :class="isEv ? 'preview-card--ev' : 'preview-card--fuel'">
+        <view class="preview-head">
+          <text class="preview-title">
+            {{ isEv ? '本次电耗预估' : '本次油耗预估' }}
+          </text>
+          <view class="preview-live">
+            <view class="preview-live-dot" />
+            <text class="preview-live-text">
+              实时计算
+            </text>
+          </view>
+        </view>
+        <view class="preview-value-row">
+          <text class="preview-value num">
+            {{ previewConsumptionText }}
+          </text>
+          <text class="preview-unit">
+            {{ consumeUnit }}
+          </text>
+        </view>
+        <view class="preview-meta">
+          <view class="preview-meta-item">
+            <text class="preview-meta-label">
+              {{ previewDistanceLabel }}
+            </text>
+            <text class="preview-meta-value num">
+              {{ previewDistanceText }}
+            </text>
+          </view>
+          <view class="preview-meta-divider" />
+          <view class="preview-meta-item">
+            <text class="preview-meta-label">
+              每公里成本
+            </text>
+            <text class="preview-meta-value num">
+              {{ previewPerKmText }}
+            </text>
+          </view>
+          <view class="preview-meta-divider" />
+          <view class="preview-meta-item">
+            <text class="preview-meta-label">
+              折合单价
+            </text>
+            <text class="preview-meta-value num">
+              {{ previewUnitPriceText }}
+            </text>
+          </view>
+        </view>
+        <text class="preview-hint">
+          {{ previewHint }}
+        </text>
+      </view>
+
+      <!-- 补充信息 -->
+      <view class="form-card form-card--extra">
+        <view class="extra-head">
+          <text class="extra-title">
+            补充信息
+          </text>
+          <text class="extra-optional">
+            选填
+          </text>
+        </view>
+
+        <view v-if="isEv" class="form-item form-item--extra">
+          <view class="form-label-row">
+            <text class="form-label">
+              充电损耗
+            </text>
+            <text class="form-hint">
+              选填，订单电量未进入电池的比例
+            </text>
+          </view>
+          <view :class="fieldClass('loss', lossError !== '')">
+            <input
+              class="field-input num"
+              type="digit"
+              :value="form.lossPercent"
+              maxlength="4"
+              placeholder="0"
+              placeholder-class="field-placeholder"
+              @input="onLossInput"
+              @focus="onFocus('loss')"
+              @blur="onBlur"
+            />
+            <text class="field-unit">
+              %
+            </text>
+          </view>
+          <text v-if="lossError !== ''" class="field-error">
+            {{ lossError }}
+          </text>
+        </view>
+
+        <view class="form-item form-item--extra">
+          <view class="form-label-row">
+            <text class="form-label">
+              {{ stationLabel }}
+            </text>
+          </view>
+          <view :class="fieldClass('station', false)">
+            <input
+              class="field-input field-input--text"
+              type="text"
+              :value="form.station"
+              maxlength="20"
+              :placeholder="stationPlaceholder"
+              placeholder-class="field-placeholder--text"
+              @input="onStationInput"
+              @focus="onFocus('station')"
+              @blur="onBlur"
+            />
+          </view>
+        </view>
+
+        <view class="form-item form-item--extra">
+          <view class="form-label-row">
+            <text class="form-label">
+              备注
+            </text>
+          </view>
+          <view :class="fieldClass('note', false)">
+            <input
+              class="field-input field-input--text"
+              type="text"
+              :value="form.note"
+              maxlength="40"
+              placeholder="例如：市区通勤、开空调、高速为主…"
+              placeholder-class="field-placeholder--text"
+              @input="onNoteInput"
+              @focus="onFocus('note')"
+              @blur="onBlur"
+            />
+          </view>
+        </view>
+      </view>
+    </view>
+
+    <!-- 底部保存 -->
+    <view class="save-dock">
+      <view class="save-btn" :class="saving ? 'save-btn--busy' : ''" @click="submit">
+        <text class="save-text">
+          {{ saving ? '正在保存…' : (isEditing ? '保存修改' : '保存这笔记录') }}
+        </text>
+        <view class="save-check" :class="isEv ? 'save-check--ev' : 'save-check--fuel'">
+          <text class="save-check-text">
+            ✓
+          </text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<style>
+.page {
+  width: 100%;
+  min-height: 100vh;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  box-sizing: border-box;
+  background-color: #ffffff;
+}
+
+.content {
+  box-sizing: border-box;
+  padding: calc(24rpx + var(--status-bar-height, env(safe-area-inset-top, 0px))) 32rpx calc(230rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+.num {
+  font-family: 'DIN Alternate', 'SF Pro Display', 'Helvetica Neue', Arial, sans-serif;
+}
+
+/* ---------- 顶部栏 ---------- */
+.topbar {
+  height: 72rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.back-btn {
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 32rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #e8e2d6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.chevron-left {
+  width: 14rpx;
+  height: 14rpx;
+  border-left: 3rpx solid #17251f;
+  border-bottom: 3rpx solid #17251f;
+  transform: rotate(45deg);
+  margin-left: 6rpx;
+}
+
+.topbar-title {
+  font-size: 31rpx;
+  line-height: 40rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.topbar-holder {
+  width: 64rpx;
+  height: 64rpx;
+}
+
+/* ---------- 模式提示 ---------- */
+.intro {
+  margin-top: 26rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.intro-icon {
+  flex-shrink: 0;
+  width: 84rpx;
+  height: 84rpx;
+  border-radius: 28rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.intro-icon--fuel {
+  background-color: #fbe3d6;
+}
+
+.intro-icon--ev {
+  background-color: #d9f0e9;
+}
+
+.intro-icon-img {
+  width: 46rpx;
+  height: 46rpx;
+}
+
+.intro-text {
+  margin-left: 18rpx;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.intro-title {
+  font-size: 34rpx;
+  line-height: 44rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.intro-desc {
+  margin-top: 4rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #818a82;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 表单卡片 ---------- */
+.form-card {
+  margin-top: 26rpx;
+  padding: 26rpx 28rpx 30rpx;
+  border-radius: 38rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 10rpx 30rpx rgba(23, 37, 31, 0.045);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.form-card--extra {
+  margin-top: 24rpx;
+}
+
+.date-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.date-left {
+  display: flex;
+  flex-direction: column;
+}
+
+.date-label {
+  font-size: 22rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+}
+
+.date-value {
+  margin-top: 4rpx;
+  font-size: 29rpx;
+  line-height: 40rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.date-chip {
+  height: 58rpx;
+  padding: 0 20rpx;
+  border-radius: 29rpx;
+  background-color: #f4efe6;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.date-chip-text {
+  font-size: 24rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: #4f5c54;
+}
+
+.chevron-right {
+  width: 10rpx;
+  height: 10rpx;
+  margin-left: 10rpx;
+  border-top: 3rpx solid #6d7a71;
+  border-right: 3rpx solid #6d7a71;
+  transform: rotate(45deg);
+}
+
+.card-divider {
+  height: 2rpx;
+  margin: 24rpx 0 4rpx;
+  background-color: #f0ebe1;
+}
+
+.form-item {
+  margin-top: 24rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.form-item--extra {
+  margin-top: 20rpx;
+}
+
+.form-label-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12rpx;
+  padding: 0 4rpx;
+}
+
+.form-label {
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #33423a;
+}
+
+.form-hint {
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #9b9487;
+  white-space: nowrap;
+}
+
+.field-box {
+  height: 100rpx;
+  padding: 0 24rpx;
+  border-radius: 24rpx;
+  background-color: #f6f2e9;
+  border: 2rpx solid transparent;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.field-box--focus {
+  background-color: #ffffff;
+  border-color: #17251f;
+}
+
+.field-box--error {
+  background-color: #fdf4f1;
+  border-color: #d2503f;
+}
+
+.field-input {
+  flex: 1;
+  min-width: 0;
+  height: 96rpx;
+  line-height: 96rpx;
+  font-size: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+  background-color: transparent;
+  border: none;
+}
+
+.field-input--text {
+  font-size: 27rpx;
+  font-weight: 500;
+  line-height: 96rpx;
+}
+
+.field-prefix {
+  font-size: 32rpx;
+  line-height: 40rpx;
+  font-weight: 700;
+  color: #17251f;
+  margin-right: 12rpx;
+}
+
+.field-unit {
+  margin-left: 14rpx;
+  font-size: 24rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: #8a9188;
+  white-space: nowrap;
+}
+
+.field-placeholder {
+  color: #b6afa1;
+  font-weight: 500;
+  font-size: 30rpx;
+}
+
+.field-placeholder--text {
+  color: #b6afa1;
+  font-weight: 500;
+  font-size: 27rpx;
+}
+
+.field-error {
+  margin-top: 10rpx;
+  padding: 0 4rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #c44737;
+}
+
+/* ---------- 实时预估卡 ---------- */
+.preview-card {
+  position: relative;
+  margin-top: 24rpx;
+  padding: 28rpx 30rpx 26rpx;
+  border-radius: 38rpx;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.preview-card--fuel {
+  background-color: #e8623a;
+  box-shadow: 0 18rpx 40rpx rgba(232, 98, 58, 0.26);
+}
+
+.preview-card--ev {
+  background-color: #0c9b82;
+  box-shadow: 0 18rpx 40rpx rgba(12, 155, 130, 0.26);
+}
+
+.preview-head {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.preview-title {
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: rgba(255, 253, 248, 0.92);
+}
+
+.preview-live {
+  height: 40rpx;
+  padding: 0 16rpx;
+  border-radius: 20rpx;
+  background-color: rgba(255, 253, 248, 0.18);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.preview-live-dot {
+  width: 8rpx;
+  height: 8rpx;
+  border-radius: 4rpx;
+  margin-right: 8rpx;
+}
+
+.preview-live-dot {
+  background-color: #fff9ef;
+}
+
+.preview-live-text {
+  font-size: 19rpx;
+  line-height: 26rpx;
+  font-weight: 600;
+  color: rgba(255, 253, 248, 0.9);
+  letter-spacing: 1rpx;
+}
+
+.preview-value-row {
+  position: relative;
+  margin-top: 12rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+}
+
+.preview-value {
+  font-size: 72rpx;
+  line-height: 82rpx;
+  font-weight: 700;
+  letter-spacing: -1rpx;
+  color: #fff9ef;
+}
+
+.preview-unit {
+  margin-left: 14rpx;
+  font-size: 23rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+}
+
+.preview-card--fuel .preview-unit,
+.preview-card--ev .preview-unit {
+  color: #fff9ef;
+}
+
+.preview-meta {
+  position: relative;
+  margin-top: 18rpx;
+  padding-top: 20rpx;
+  border-top: 2rpx solid rgba(255, 253, 248, 0.22);
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.preview-meta-item {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.preview-meta-divider {
+  width: 2rpx;
+  margin: 2rpx 14rpx;
+  background-color: rgba(255, 253, 248, 0.22);
+}
+
+.preview-meta-label {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: rgba(255, 253, 248, 0.86);
+  white-space: nowrap;
+}
+
+.preview-meta-value {
+  margin-top: 6rpx;
+  font-size: 28rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #fff9ef;
+  white-space: nowrap;
+}
+
+.preview-hint {
+  position: relative;
+  margin-top: 18rpx;
+  font-size: 21rpx;
+  line-height: 32rpx;
+  color: rgba(255, 253, 248, 0.88);
+}
+
+/* ---------- 补充信息 ---------- */
+.extra-head {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.extra-title {
+  font-size: 28rpx;
+  line-height: 38rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.extra-optional {
+  font-size: 22rpx;
+  line-height: 30rpx;
+  color: #a29b8e;
+}
+
+/* ---------- 底部保存 ---------- */
+.save-dock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 30;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  padding: 50rpx 32rpx calc(26rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+  background-color: #ffffff;
+}
+
+.save-btn {
+  height: 108rpx;
+  padding: 0 20rpx 0 40rpx;
+  border-radius: 36rpx;
+  background-color: #17251f;
+  box-shadow: 0 16rpx 36rpx rgba(23, 37, 31, 0.22);
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  box-sizing: border-box;
+}
+
+.save-btn--busy {
+  opacity: 0.7;
+}
+
+.save-text {
+  font-size: 30rpx;
+  line-height: 40rpx;
+  font-weight: 600;
+  color: #fffdf8;
+  letter-spacing: 0.5rpx;
+}
+
+.save-check {
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 32rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.save-check--fuel {
+  background-color: #ef744b;
+}
+
+.save-check--ev {
+  background-color: #1db697;
+}
+
+.save-check-text {
+  font-size: 30rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+/* ---------- 分段选择（是否加满 / 充电方式） ---------- */
+.seg-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.seg-chip {
+  flex: 1;
+  height: 72rpx;
+  margin-right: 14rpx;
+  border-radius: 24rpx;
+  background-color: #f6f2e9;
+  border: 2rpx solid transparent;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.seg-chip:last-child {
+  margin-right: 0;
+}
+
+.seg-chip--fuel-active {
+  background-color: #fce7db;
+  border-color: #e8623a;
+}
+
+.seg-chip--ev-active {
+  background-color: #ddf3ed;
+  border-color: #0c9b82;
+}
+
+.seg-chip-text {
+  font-size: 25rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #6f7b73;
+}
+
+.seg-chip--fuel-active .seg-chip-text {
+  color: #b64a25;
+}
+
+.seg-chip--ev-active .seg-chip-text {
+  color: #087866;
+}
+</style>

@@ -1,0 +1,1024 @@
+<script setup lang="ts">
+import { computed } from 'vue'
+import AppTabBar from '@/components/AppTabBar.uvue'
+import { useAppStore } from '@/store/app.ts'
+import type { ThemeMode } from '@/types/index.ts'
+import { formatMoney } from '@/utils/format.ts'
+import { ENTRY_EDIT, ENTRY_FROM_ADD, routes } from '@/utils/routes.ts'
+import { energyLabel, formatPlate, normalizeVehicleNickname, vehicleDisplayName, vehicleSpecText, vehicleTypeLabel } from '@/utils/vehicle.ts'
+
+const store = useAppStore()
+let redirecting = false
+
+function ensureMode() {
+  if (store.currentVehicle == null && !redirecting) {
+    redirecting = true
+    uni.reLaunch({ url: routes.entry })
+  }
+}
+
+onLoad(() => {
+  ensureMode()
+})
+
+onPageShow(() => {
+  ensureMode()
+})
+
+const vehicles = computed(() => store.vehicles)
+
+interface VehicleCard {
+  id: string
+  /** 展示名：昵称优先，空则车牌 */
+  title: string
+  plateLine: string
+  specText: string
+  deleteLabel: string
+  summaryText: string
+  isCurrent: boolean
+  isEv: boolean
+  cardClass: string
+}
+
+const vehicleCards = computed<VehicleCard[]>(() => {
+  const cards: VehicleCard[] = []
+  const list = store.vehicles
+  for (let i = 0; i < list.length; i++) {
+    const vehicle = list[i]
+    const records = store.recordsForVehicle(vehicle.id)
+    let total = 0
+    for (let j = 0; j < records.length; j++)
+      total += records[j].cost
+    const isEv = vehicle.type === 'ev'
+    const plate = formatPlate(vehicle.plate)
+    const title = vehicleDisplayName(vehicle)
+    const typeLabel = `${vehicleTypeLabel(vehicle.type)} · ${energyLabel(vehicle.type)}`
+    const hasNickname = normalizeVehicleNickname(vehicle.nickname) !== ''
+    cards.push({
+      id: vehicle.id,
+      title,
+      plateLine: hasNickname ? `${plate} · ${typeLabel}` : typeLabel,
+      specText: vehicleSpecText(vehicle),
+      deleteLabel: hasNickname ? `${title}（${plate}）` : plate,
+      summaryText: records.length === 0
+        ? '还没有记录，点击底部 + 记一笔'
+        : `已记录 ${records.length} 笔 · 累计 ¥${formatMoney(total)}`,
+      isCurrent: vehicle.id === store.currentVehicleId,
+      isEv,
+      cardClass: isEv ? 'mode-card mode-card--ev' : 'mode-card mode-card--fuel',
+    })
+  }
+  return cards
+})
+
+function goAddVehicle() {
+  uni.navigateTo({ url: `${routes.entry}?from=${ENTRY_FROM_ADD}` })
+}
+
+function goEditVehicle(vehicleId: string) {
+  uni.navigateTo({ url: `${routes.entry}?${ENTRY_EDIT}=${vehicleId}` })
+}
+
+async function confirmDeleteVehicle(card: VehicleCard) {
+  const count = store.recordsForVehicle(card.id).length
+  const content = count > 0
+    ? `删除后，这辆车的 ${count} 笔记录也会一并删除，且无法恢复。`
+    : '删除后无法恢复，之后可以重新添加这辆车。'
+  const res = await uni.showModal({
+    title: `删除 ${card.deleteLabel}？`,
+    content,
+    confirmText: '删除',
+    cancelText: '取消',
+    confirmColor: '#C44737',
+  })
+  if (res == null || !res.confirm)
+    return
+  const ok = store.deleteVehicle(card.id)
+  if (!ok) {
+    uni.showToast({ title: '车辆不存在或已删除', icon: 'none' })
+    return
+  }
+  const saved = store.persistError === ''
+  if (store.vehicles.length === 0) {
+    uni.reLaunch({ url: routes.entry })
+    return
+  }
+  uni.showToast({
+    title: saved ? (count > 0 ? `已删除，同时清除 ${count} 笔记录` : '车辆已删除') : '已删除，但本机保存失败',
+    icon: 'none',
+  })
+}
+
+function selectTheme(theme: ThemeMode) {
+  if (store.theme === theme)
+    return
+  store.setTheme(theme)
+}
+
+function selectVehicle(vehicleId: string) {
+  if (vehicleId === store.currentVehicleId)
+    return
+  const saved = store.setCurrentVehicle(vehicleId)
+  if (!saved && store.persistError !== '')
+    uni.showToast({ title: '已切换，但本机保存失败', icon: 'none' })
+}
+
+async function handleReset() {
+  const res = await uni.showModal({
+    title: '清空本机数据',
+    content: '将清除本机保存的全部车辆、记录与外观偏好，且无法恢复。',
+    confirmText: '清空',
+    cancelText: '取消',
+    confirmColor: '#C44737',
+  })
+  if (res == null || !res.confirm)
+    return
+  store.resetAll()
+  uni.reLaunch({ url: routes.entry })
+}
+</script>
+
+<template>
+  <view :class="store.theme === 'dark' ? 'page page--dark' : 'page'">
+    <view class="content">
+      <!-- 顶部栏 -->
+      <view class="topbar">
+        <view class="topbar-left">
+          <text class="topbar-title">
+            我的
+          </text>
+          <text class="topbar-sub">
+            本机与偏好
+          </text>
+        </view>
+        <image class="brand-logo" src="/static/logo.png" mode="aspectFit" />
+      </view>
+
+      <!-- 本地模式卡片 -->
+      <view class="profile-card">
+
+        <view class="profile-top">
+          <view class="avatar">
+            <text class="avatar-text">
+              本
+            </text>
+          </view>
+          <view class="profile-info">
+            <view class="profile-name-row">
+              <text class="profile-name">
+                本地车主
+              </text>
+              <view class="profile-tag">
+                <text class="profile-tag-text">
+                  纯本地模式
+                </text>
+              </view>
+            </view>
+            <text class="profile-sub">
+              数据仅保存在当前设备 · 无需登录
+            </text>
+          </view>
+        </view>
+
+        <view class="local-note">
+          <view class="local-note-dot" />
+          <text class="local-note-text">
+            车辆与记录保存在本机车库，不上传服务器；清除小程序缓存或更换设备后数据不会跟随。
+          </text>
+        </view>
+      </view>
+
+      <!-- 我的车辆 -->
+      <view class="section-head">
+        <text class="section-title">
+          我的车辆
+        </text>
+        <view class="section-action" @click="goAddVehicle">
+          <text class="section-action-text">
+            添加车辆
+          </text>
+          <view class="chevron-right" />
+        </view>
+      </view>
+
+      <view class="vehicle-list">
+        <view
+          v-for="card in vehicleCards"
+          :key="card.id"
+          :class="card.cardClass"
+          @click="selectVehicle(card.id)"
+        >
+          <view class="mode-icon" :class="card.isEv ? 'mode-icon--ev' : 'mode-icon--fuel'">
+            <image class="mode-icon-img" :src="card.isEv ? '/static/icons/ev.png' : '/static/icons/fuel.png'" mode="aspectFit" />
+          </view>
+          <view class="mode-info">
+            <view class="mode-title-row">
+              <text class="mode-title vehicle-plate">
+                {{ card.title }}
+              </text>
+              <view v-if="card.isCurrent" class="mode-live" :class="card.isEv ? 'mode-live--ev' : 'mode-live--fuel'">
+                <view class="mode-live-dot" :class="card.isEv ? 'mode-live-dot--ev' : 'mode-live-dot--fuel'" />
+                <text class="mode-live-text">
+                  当前
+                </text>
+              </view>
+            </view>
+            <text class="mode-desc">
+              {{ card.plateLine }}
+            </text>
+            <text v-if="card.specText !== ''" class="vehicle-spec">
+              {{ card.specText }}
+            </text>
+            <text class="mode-count">
+              {{ card.summaryText }}
+            </text>
+            <view class="vehicle-links">
+              <view class="vehicle-link" @click.stop="goEditVehicle(card.id)">
+                <text class="vehicle-link-text">
+                  编辑资料
+                </text>
+              </view>
+              <view class="vehicle-link vehicle-link--danger" @click.stop="confirmDeleteVehicle(card)">
+                <text class="vehicle-link-text vehicle-link-text--danger">
+                  删除
+                </text>
+              </view>
+            </view>
+          </view>
+          <view v-if="!card.isCurrent" class="vehicle-switch">
+            <text class="vehicle-switch-text">
+              切换
+            </text>
+          </view>
+        </view>
+
+        <view class="vehicle-add" @click="goAddVehicle">
+          <text class="vehicle-add-plus">
+            ＋
+          </text>
+          <text class="vehicle-add-text">
+            添加车辆
+          </text>
+        </view>
+      </view>
+
+      <!-- 外观 -->
+      <view class="section-head section-head--more">
+        <text class="section-title">
+          外观
+        </text>
+        <text class="section-hint">
+          切换后自动保存
+        </text>
+      </view>
+
+      <view class="theme-card">
+        <view class="theme-option" :class="store.theme === 'light' ? 'theme-option--active' : ''" @click="selectTheme('light')">
+          <view class="theme-preview theme-preview--light">
+            <view class="theme-dot theme-dot--fuel-light" />
+            <view class="theme-dot theme-dot--ev-light" />
+          </view>
+          <view class="theme-info">
+            <text class="theme-name">
+              浅色
+            </text>
+            <text class="theme-desc">
+              白色底 · 燃油橙 / 电耗青
+            </text>
+          </view>
+          <view class="theme-check" :class="store.theme === 'light' ? 'theme-check--on' : ''">
+            <text v-if="store.theme === 'light'" class="theme-check-mark">
+              ✓
+            </text>
+          </view>
+        </view>
+
+        <view class="theme-option" :class="store.theme === 'dark' ? 'theme-option--active' : ''" @click="selectTheme('dark')">
+          <view class="theme-preview theme-preview--dark">
+            <view class="theme-dot theme-dot--fuel-dark" />
+            <view class="theme-dot theme-dot--ev-dark" />
+          </view>
+          <view class="theme-info">
+            <text class="theme-name">
+              深色
+            </text>
+            <text class="theme-desc">
+              墨黑绿底 · 陶土橙 / 松石绿
+            </text>
+          </view>
+          <view class="theme-check" :class="store.theme === 'dark' ? 'theme-check--on' : ''">
+            <text v-if="store.theme === 'dark'" class="theme-check-mark">
+              ✓
+            </text>
+          </view>
+        </view>
+      </view>
+
+      <!-- 更多 -->
+      <view class="section-head section-head--more">
+        <text class="section-title">
+          数据与关于
+        </text>
+      </view>
+
+      <view class="menu-card">
+        <view class="menu-row">
+          <text class="menu-label">
+            本地数据
+          </text>
+          <text class="menu-value">
+            车辆与记录 · 自动保存在本机
+          </text>
+        </view>
+        <view class="menu-divider" />
+        <view class="menu-row">
+          <text class="menu-label">
+            当前版本
+          </text>
+          <text class="menu-value">
+            油电记 · 原型 0.1.0
+          </text>
+        </view>
+        <view class="menu-divider" />
+        <view class="menu-row" @click="handleReset">
+          <text class="menu-label menu-label--danger">
+            清空本机数据
+          </text>
+          <text class="menu-value">
+            重置车辆、记录与外观
+          </text>
+        </view>
+      </view>
+
+      <!-- 底部品牌 -->
+      <view class="foot">
+        <image class="foot-logo" src="/static/logo.png" mode="aspectFit" />
+        <text class="foot-text">
+          油电记 · 每一公里，都算得清
+        </text>
+      </view>
+    </view>
+
+    <AppTabBar active="mine" />
+  </view>
+</template>
+
+<style>
+.page {
+  width: 100%;
+  min-height: 100vh;
+  max-width: 430px;
+  margin-left: auto;
+  margin-right: auto;
+  background-color: #ffffff;
+}
+
+.content {
+  box-sizing: border-box;
+  padding: calc(24rpx + var(--status-bar-height, env(safe-area-inset-top, 0px))) 32rpx calc(230rpx + var(--uni-safe-area-inset-bottom, env(safe-area-inset-bottom, 0px)));
+}
+
+/* ---------- 顶部栏 ---------- */
+.topbar {
+  height: 76rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.topbar-left {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+}
+
+.topbar-title {
+  font-size: 46rpx;
+  line-height: 56rpx;
+  font-weight: 800;
+  letter-spacing: -1rpx;
+  color: #17251f;
+}
+
+.topbar-sub {
+  margin-left: 16rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #8a9188;
+}
+
+.brand-logo {
+  width: 60rpx;
+  height: 60rpx;
+  border-radius: 18rpx;
+}
+
+/* ---------- 本地模式卡 ---------- */
+.profile-card {
+  position: relative;
+  margin-top: 28rpx;
+  padding: 34rpx 30rpx 30rpx;
+  border-radius: 44rpx;
+  background-color: #f4f9f7;
+  background-color: rgba(244, 249, 247, 0.82);
+  border: 2rpx solid rgba(222, 232, 227, 0.95);
+  box-shadow: 0 12rpx 32rpx rgba(23, 37, 31, 0.08), inset 0 1rpx 0 rgba(255, 255, 255, 0.95);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  backdrop-filter: blur(18px) saturate(140%);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.profile-top {
+  position: relative;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.avatar {
+  flex-shrink: 0;
+  width: 106rpx;
+  height: 106rpx;
+  border-radius: 38rpx;
+  background-color: #17251f;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 10rpx 20rpx rgba(23, 37, 31, 0.2);
+}
+
+.avatar-text {
+  font-size: 44rpx;
+  line-height: 52rpx;
+  font-weight: 800;
+  color: #ffffff;
+  text-align: center;
+}
+
+.profile-info {
+  flex: 1;
+  min-width: 0;
+  margin-left: 22rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.profile-name-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.profile-name {
+  font-size: 38rpx;
+  line-height: 48rpx;
+  font-weight: 800;
+  color: #17251f;
+}
+
+.profile-tag {
+  margin-left: 14rpx;
+  height: 36rpx;
+  padding: 0 14rpx;
+  border-radius: 18rpx;
+  background-color: #e4eee9;
+  border: 2rpx solid #d6e3dd;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.profile-tag-text {
+  font-size: 18rpx;
+  line-height: 24rpx;
+  font-weight: 700;
+  letter-spacing: 1rpx;
+  color: #4d5c53;
+  white-space: nowrap;
+}
+
+.profile-sub {
+  margin-top: 8rpx;
+  font-size: 21rpx;
+  line-height: 32rpx;
+  color: #66736b;
+}
+
+.local-note {
+  margin-top: 24rpx;
+  padding: 16rpx 18rpx;
+  border-radius: 22rpx;
+  background-color: rgba(255, 255, 255, 0.62);
+  border: 2rpx solid rgba(214, 227, 221, 0.9);
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+
+.local-note-dot {
+  flex-shrink: 0;
+  width: 8rpx;
+  height: 8rpx;
+  margin-top: 12rpx;
+  margin-right: 10rpx;
+  border-radius: 4rpx;
+  background-color: #0c9b82;
+}
+
+.local-note-text {
+  flex: 1;
+  font-size: 21rpx;
+  line-height: 32rpx;
+  color: #5f6c64;
+}
+
+/* ---------- 区块标题 ---------- */
+.section-head {
+  margin-top: 40rpx;
+  padding: 0 6rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.section-head--more {
+  margin-top: 34rpx;
+}
+
+.section-title {
+  font-size: 29rpx;
+  line-height: 40rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.section-action {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  padding: 6rpx 2rpx 6rpx 16rpx;
+}
+
+.section-action-text {
+  font-size: 24rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  color: #4d5c53;
+}
+
+.chevron-right {
+  width: 10rpx;
+  height: 10rpx;
+  margin-left: 10rpx;
+  border-top: 3rpx solid #6d7a71;
+  border-right: 3rpx solid #6d7a71;
+  transform: rotate(45deg);
+}
+
+/* ---------- 当前模式卡 ---------- */
+.mode-card {
+  margin-top: 18rpx;
+  padding: 26rpx;
+  border-radius: 36rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  box-sizing: border-box;
+}
+
+.mode-card--fuel {
+  background-color: #fce7db;
+  border: 2rpx solid rgba(232, 98, 58, 0.2);
+  box-shadow: 0 10rpx 28rpx rgba(232, 98, 58, 0.07);
+}
+
+.mode-card--ev {
+  background-color: #ddf3ed;
+  border: 2rpx solid rgba(12, 155, 130, 0.2);
+  box-shadow: 0 10rpx 28rpx rgba(12, 155, 130, 0.08);
+}
+
+.mode-icon {
+  flex-shrink: 0;
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 28rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.mode-icon--fuel {
+  background-color: #fbe0d2;
+}
+
+.mode-icon--ev {
+  background-color: #d3eee6;
+}
+
+.mode-icon-img {
+  width: 50rpx;
+  height: 50rpx;
+}
+
+.mode-info {
+  flex: 1;
+  min-width: 0;
+  margin-left: 20rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.mode-title-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.mode-title {
+  font-size: 32rpx;
+  line-height: 42rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.mode-live {
+  margin-left: 14rpx;
+  height: 36rpx;
+  padding: 0 14rpx;
+  border-radius: 18rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.mode-live--fuel {
+  background-color: rgba(232, 98, 58, 0.12);
+}
+
+.mode-live--ev {
+  background-color: rgba(12, 155, 130, 0.12);
+}
+
+.mode-live-dot {
+  width: 8rpx;
+  height: 8rpx;
+  border-radius: 4rpx;
+  margin-right: 8rpx;
+}
+
+.mode-live-dot--fuel {
+  background-color: #e8623a;
+}
+
+.mode-live-dot--ev {
+  background-color: #0c9b82;
+}
+
+.mode-live-text {
+  font-size: 19rpx;
+  line-height: 26rpx;
+  font-weight: 700;
+}
+
+.mode-live--fuel .mode-live-text {
+  color: #b64a25;
+}
+
+.mode-live--ev .mode-live-text {
+  color: #087866;
+}
+
+.mode-desc {
+  margin-top: 8rpx;
+  font-size: 23rpx;
+  line-height: 34rpx;
+  color: #66736b;
+}
+
+.mode-count {
+  margin-top: 12rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  font-weight: 600;
+  color: #3c4b42;
+}
+
+.vehicle-list {
+  margin-top: 18rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.vehicle-list .mode-card {
+  margin-top: 0;
+  margin-bottom: 16rpx;
+  align-items: center;
+}
+
+.vehicle-plate {
+  font-size: 36rpx;
+  line-height: 44rpx;
+  letter-spacing: 1rpx;
+}
+
+.vehicle-switch {
+  flex-shrink: 0;
+  margin-left: 12rpx;
+  height: 44rpx;
+  padding: 0 16rpx;
+  border-radius: 22rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #dcd5c8;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.vehicle-switch-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #4d5c53;
+}
+
+.vehicle-spec {
+  margin-top: 4rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #6f7b73;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.vehicle-links {
+  margin-top: 14rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.vehicle-link {
+  height: 40rpx;
+  padding: 0 16rpx;
+  margin-right: 10rpx;
+  border-radius: 20rpx;
+  background-color: rgba(255, 255, 255, 0.72);
+  border: 2rpx solid #e2ddd2;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.vehicle-link--danger {
+  background-color: rgba(196, 71, 55, 0.06);
+  border-color: rgba(196, 71, 55, 0.18);
+}
+
+.vehicle-link-text {
+  font-size: 20rpx;
+  line-height: 28rpx;
+  font-weight: 600;
+  color: #4d5c53;
+}
+
+.vehicle-link-text--danger {
+  color: #c44737;
+}
+
+.vehicle-add {
+  height: 96rpx;
+  border-radius: 32rpx;
+  border: 2rpx dashed #cfc7b9;
+  background-color: #faf7f0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.vehicle-add-plus {
+  font-size: 34rpx;
+  line-height: 40rpx;
+  font-weight: 600;
+  color: #17251f;
+}
+
+.vehicle-add-text {
+  margin-left: 8rpx;
+  font-size: 26rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+/* ---------- 菜单卡 ---------- */
+.menu-card {
+  margin-top: 18rpx;
+  padding: 4rpx 26rpx;
+  border-radius: 34rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  box-shadow: 0 8rpx 24rpx rgba(23, 37, 31, 0.04);
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+}
+
+.menu-row {
+  min-height: 98rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.menu-label {
+  font-size: 26rpx;
+  line-height: 36rpx;
+  font-weight: 600;
+  color: #22332a;
+}
+
+.menu-label--danger {
+  color: #bf4635;
+}
+
+.menu-value {
+  margin-left: 20rpx;
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: #8f978f;
+  text-align: right;
+}
+
+.menu-divider {
+  height: 2rpx;
+  background-color: #f1ece2;
+}
+
+/* ---------- 页脚 ---------- */
+.foot {
+  margin-top: 44rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.foot-logo {
+  width: 36rpx;
+  height: 36rpx;
+  border-radius: 10rpx;
+}
+
+.foot-text {
+  margin-left: 12rpx;
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #a79f91;
+  letter-spacing: 0.5rpx;
+}
+
+/* ---------- 外观 ---------- */
+.section-hint {
+  font-size: 21rpx;
+  line-height: 30rpx;
+  color: #8a9188;
+}
+
+.theme-card {
+  margin-top: 18rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.theme-option {
+  padding: 20rpx 22rpx;
+  border-radius: 30rpx;
+  background-color: #ffffff;
+  border: 2rpx solid #ece6da;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  box-sizing: border-box;
+}
+
+.theme-option + .theme-option {
+  margin-top: 14rpx;
+}
+
+.theme-option--active {
+  border-color: #17251f;
+  background-color: #faf7f0;
+}
+
+.theme-preview {
+  flex-shrink: 0;
+  width: 76rpx;
+  height: 76rpx;
+  border-radius: 24rpx;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.theme-preview--light {
+  background-color: #ffffff;
+  border: 2rpx solid #e8e2d6;
+}
+
+.theme-preview--dark {
+  background-color: #0e1512;
+  border: 2rpx solid #2b3a33;
+}
+
+.theme-dot {
+  width: 18rpx;
+  height: 18rpx;
+  border-radius: 9rpx;
+}
+
+.theme-dot + .theme-dot {
+  margin-left: 6rpx;
+}
+
+.theme-dot--fuel-light {
+  background-color: #e8623a;
+}
+
+.theme-dot--ev-light {
+  background-color: #0c9b82;
+}
+
+.theme-dot--fuel-dark {
+  background-color: #be603c;
+}
+
+.theme-dot--ev-dark {
+  background-color: #2d9285;
+}
+
+.theme-info {
+  flex: 1;
+  min-width: 0;
+  margin-left: 18rpx;
+  display: flex;
+  flex-direction: column;
+}
+
+.theme-name {
+  font-size: 27rpx;
+  line-height: 36rpx;
+  font-weight: 700;
+  color: #17251f;
+}
+
+.theme-desc {
+  margin-top: 4rpx;
+  font-size: 20rpx;
+  line-height: 28rpx;
+  color: #8a9188;
+}
+
+.theme-check {
+  flex-shrink: 0;
+  width: 38rpx;
+  height: 38rpx;
+  margin-left: 14rpx;
+  border-radius: 19rpx;
+  border: 2rpx solid #cfc7b9;
+  background-color: #ffffff;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+}
+
+.theme-check--on {
+  border-color: #17251f;
+  background-color: #17251f;
+}
+
+.theme-check-mark {
+  font-size: 22rpx;
+  line-height: 28rpx;
+  font-weight: 700;
+  color: #ffffff;
+}
+</style>
