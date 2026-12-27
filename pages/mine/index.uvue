@@ -336,7 +336,7 @@ async function handleReset() {
             当前版本
           </text>
           <text class="menu-value">
-            油电记 · 原型 0.1.0
+            油电记 · 1.0.0
           </text>
         </view>
         <view class="menu-divider" />

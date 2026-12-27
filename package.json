@@ -1,8 +1,8 @@
 {
   "name": "EnergyRecord-uni-x",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "油电记 · 个人车辆油耗与电耗记录小程序（uni-app x 原型）",
+  "description": "油电记 · 个人车辆油耗与电耗记录小程序（uni-app x）",
   "scripts": {
     "check": "node scripts/check.mjs"
   },

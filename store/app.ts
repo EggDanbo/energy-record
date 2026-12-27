@@ -155,7 +155,7 @@ class AppStore {
         return { success: false, message: '这辆车已经在你的车库里了，直接切换即可', vehicle: null }
     }
     if (list.length >= 12)
-      return { success: false, message: '原型最多保存 12 辆车', vehicle: null }
+      return { success: false, message: '最多保存 12 辆车', vehicle: null }
 
     const now = Date.now()
     const vehicle: Vehicle = {

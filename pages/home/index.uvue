@@ -537,7 +537,7 @@ function loadDemo() {
         </view>
         <view class="empty-secondary" @click="loadDemo">
           <text class="empty-secondary-text">
-            先看看示例数据（原型）
+            先看看示例数据
           </text>
         </view>
       </view>
